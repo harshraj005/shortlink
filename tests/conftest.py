@@ -3,13 +3,15 @@ import os
 import subprocess
 from collections.abc import AsyncIterator
 
+import httpx
 import pytest
 from sqlalchemy import text
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
 from app.core.config import get_settings
-from app.db.session import create_engine_from_url, create_session_factory
+from app.db.session import create_engine_from_url, create_session_factory, get_db
+from app.main import app
 
 
 def get_test_database_url() -> str:
@@ -71,3 +73,19 @@ async def db_session(migrated_test_db: str) -> AsyncIterator[AsyncSession]:
             )
     finally:
         await engine.dispose()
+
+
+@pytest.fixture
+async def async_client(db_session: AsyncSession) -> AsyncIterator[httpx.AsyncClient]:
+    """Provide an HTTPX async client wired to the isolated test database."""
+
+    async def override_get_db() -> AsyncIterator[AsyncSession]:
+        yield db_session
+
+    app.dependency_overrides[get_db] = override_get_db
+    try:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            yield client
+    finally:
+        app.dependency_overrides.clear()

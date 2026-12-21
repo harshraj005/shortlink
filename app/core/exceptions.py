@@ -1,0 +1,41 @@
+class AppError(Exception):
+    """Base application error rendered as a structured JSON error response."""
+
+    def __init__(self, status_code: int, code: str, message: str) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.code = code
+        self.message = message
+
+
+class UrlNotFoundError(AppError):
+    """Raised when a requested short code does not exist."""
+
+    def __init__(
+        self,
+        code: str = "URL_NOT_FOUND",
+        message: str = "Short URL not found.",
+    ) -> None:
+        super().__init__(status_code=404, code=code, message=message)
+
+
+class UrlGoneError(AppError):
+    """Raised when a short URL is expired, disabled, or deleted."""
+
+    def __init__(
+        self,
+        code: str = "URL_GONE",
+        message: str = "Short URL is expired or no longer available.",
+    ) -> None:
+        super().__init__(status_code=410, code=code, message=message)
+
+
+class CodeGenerationError(AppError):
+    """Raised when generating a unique short code fails after max retries."""
+
+    def __init__(
+        self,
+        code: str = "CODE_GENERATION_FAILED",
+        message: str = "Unable to generate a unique short code. Please try again.",
+    ) -> None:
+        super().__init__(status_code=503, code=code, message=message)
