@@ -10,6 +10,7 @@ from redis.exceptions import RedisError
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 
+from app.api.v1.auth import router as auth_v1_router
 from app.api.v1.urls import router as urls_v1_router
 from app.core.config import get_settings
 from app.core.exceptions import AppError
@@ -90,6 +91,7 @@ async def health_check(request: Request) -> JSONResponse:
     )
 
 
+app.include_router(auth_v1_router, prefix="/api/v1")
 app.include_router(urls_v1_router, prefix="/api/v1")
 
 # Register catch-all /{code} router LAST so it never shadows system or API routes.

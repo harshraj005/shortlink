@@ -39,3 +39,25 @@ class CodeGenerationError(AppError):
         message: str = "Unable to generate a unique short code. Please try again.",
     ) -> None:
         super().__init__(status_code=503, code=code, message=message)
+
+
+class EmailTakenError(AppError):
+    """Raised when registering with an email that is already in use."""
+
+    def __init__(
+        self,
+        code: str = "EMAIL_TAKEN",
+        message: str = "An account with this email already exists.",
+    ) -> None:
+        super().__init__(status_code=409, code=code, message=message)
+
+
+class UnauthorizedError(AppError):
+    """Raised when authentication fails or credentials/session are invalid."""
+
+    def __init__(
+        self,
+        code: str = "UNAUTHORIZED",
+        message: str = "Authentication required.",
+    ) -> None:
+        super().__init__(status_code=401, code=code, message=message)

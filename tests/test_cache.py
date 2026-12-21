@@ -23,13 +23,14 @@ from app.services.cache import (
 
 
 async def test_redirect_miss_populates_cache_and_second_request_hits_cache(
+    auth_client: httpx.AsyncClient,
     async_client: httpx.AsyncClient,
     db_session: AsyncSession,
     test_redis: Redis,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """First redirect populates url:{code}; second redirect hits cache without querying DB."""
-    create_resp = await async_client.post(
+    create_resp = await auth_client.post(
         "/api/v1/urls",
         json={"long_url": "https://example.com/cached-target"},
     )
@@ -64,12 +65,13 @@ async def test_redirect_miss_populates_cache_and_second_request_hits_cache(
 
 
 async def test_cache_ttl_capped_at_link_expiry(
+    auth_client: httpx.AsyncClient,
     async_client: httpx.AsyncClient,
     test_redis: Redis,
 ) -> None:
     """Cached url:{code} TTL is capped at the remaining lifetime of the link."""
     expires_at = datetime.now(UTC) + timedelta(seconds=120)
-    create_resp = await async_client.post(
+    create_resp = await auth_client.post(
         "/api/v1/urls",
         json={"long_url": "https://example.com/short-ttl", "expires_at": expires_at.isoformat()},
     )
@@ -138,6 +140,7 @@ async def test_negative_cache_sets_miss_key_and_avoids_db(
 
 
 async def test_unknown_visit_then_create_clears_negative_cache(
+    auth_client: httpx.AsyncClient,
     async_client: httpx.AsyncClient,
     test_redis: Redis,
     monkeypatch: pytest.MonkeyPatch,
@@ -149,7 +152,7 @@ async def test_unknown_visit_then_create_clears_negative_cache(
     assert await test_redis.get(miss_key(code)) == "1"
 
     monkeypatch.setattr(url_service, "generate_code", lambda: code)
-    create_resp = await async_client.post(
+    create_resp = await auth_client.post(
         "/api/v1/urls",
         json={"long_url": "https://example.com/freshly-created"},
     )
@@ -188,10 +191,11 @@ async def test_url_key_wins_when_both_url_and_miss_keys_exist(
 
 
 async def test_redis_down_falls_back_to_postgres(
+    auth_client: httpx.AsyncClient,
     async_client: httpx.AsyncClient,
 ) -> None:
     """Redis failures are logged and fall back to Postgres without breaking redirects."""
-    create_resp = await async_client.post(
+    create_resp = await auth_client.post(
         "/api/v1/urls",
         json={"long_url": "https://example.com/fallback"},
     )
@@ -214,12 +218,13 @@ async def test_redis_down_falls_back_to_postgres(
 
 
 async def test_invalidate_deletes_both_keys_and_disables_immediately(
+    auth_client: httpx.AsyncClient,
     async_client: httpx.AsyncClient,
     db_session: AsyncSession,
     test_redis: Redis,
 ) -> None:
     """cache.invalidate(code) clears both keys so disabling a link returns 410 immediately."""
-    create_resp = await async_client.post(
+    create_resp = await auth_client.post(
         "/api/v1/urls",
         json={"long_url": "https://example.com/to-disable"},
     )

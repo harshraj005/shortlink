@@ -3,8 +3,9 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import get_cache
+from app.api.deps import get_cache, get_current_user
 from app.core.config import Settings, get_settings
+from app.db.models import User
 from app.db.session import get_db
 from app.schemas.url import UrlCreateRequest, UrlCreateResponse
 from app.services import url_service
@@ -19,13 +20,14 @@ async def create_short_url(
     db: Annotated[AsyncSession, Depends(get_db)],
     cache: Annotated[UrlCache, Depends(get_cache)],
     settings: Annotated[Settings, Depends(get_settings)],
+    current_user: Annotated[User, Depends(get_current_user)],
 ) -> UrlCreateResponse:
-    """Create a new short URL."""
-    # TODO(M4): Require authenticated user via get_current_user and pass user_id.
+    """Create a new short URL owned by the authenticated user."""
     url = await url_service.create_url(
         session=db,
         long_url=payload.long_url,
         expires_at=payload.expires_at,
+        user_id=current_user.id,
         cache=cache,
     )
     return UrlCreateResponse(
