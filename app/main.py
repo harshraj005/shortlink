@@ -8,9 +8,9 @@ from redis.asyncio import Redis
 from redis.exceptions import RedisError
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.ext.asyncio import create_async_engine
 
 from app.core.config import get_settings
+from app.db.session import create_engine_from_url, create_session_factory
 
 logger = logging.getLogger(__name__)
 
@@ -19,9 +19,10 @@ logger = logging.getLogger(__name__)
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """Manage database engine and Redis client lifecycle."""
     settings = get_settings()
-    engine = create_async_engine(settings.DATABASE_URL, pool_pre_ping=True)
+    engine = create_engine_from_url(settings.DATABASE_URL)
     redis_client = Redis.from_url(settings.REDIS_URL, decode_responses=True)
     app.state.db_engine = engine
+    app.state.session_factory = create_session_factory(engine)
     app.state.redis = redis_client
     try:
         yield
