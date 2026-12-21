@@ -24,7 +24,12 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """Manage database engine and Redis client lifecycle."""
     settings = get_settings()
     engine = create_engine_from_url(settings.DATABASE_URL)
-    redis_client = Redis.from_url(settings.REDIS_URL, decode_responses=True)
+    redis_client = Redis.from_url(
+        settings.REDIS_URL,
+        decode_responses=True,
+        socket_connect_timeout=0.5,
+        socket_timeout=0.5,
+    )
     app.state.db_engine = engine
     app.state.session_factory = create_session_factory(engine)
     app.state.redis = redis_client

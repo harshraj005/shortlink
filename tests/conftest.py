@@ -2,16 +2,20 @@ import asyncio
 import os
 import subprocess
 from collections.abc import AsyncIterator
+from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 import pytest
+from redis.asyncio import Redis
 from sqlalchemy import text
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
+from app.api.deps import get_cache
 from app.core.config import get_settings
 from app.db.session import create_engine_from_url, create_session_factory, get_db
 from app.main import app
+from app.services.cache import UrlCache
 
 
 def get_test_database_url() -> str:
@@ -42,10 +46,34 @@ async def ensure_test_database_exists(test_url: str) -> None:
         await admin_engine.dispose()
 
 
+def get_test_redis_url() -> str:
+    """Return an isolated test Redis URL on DB /1 and abort if misconfigured."""
+    if explicit := os.environ.get("TEST_REDIS_URL"):
+        parsed = urlsplit(explicit)
+        if parsed.path != "/1":
+            pytest.exit(
+                f"Refusing to run tests against non-test Redis DB: {parsed.path!r} (must be '/1').",
+                returncode=1,
+            )
+        return explicit
+
+    parsed = urlsplit(get_settings().REDIS_URL)
+    test_url = urlunsplit(parsed._replace(path="/1"))
+    if urlsplit(test_url).path != "/1":
+        pytest.exit("Test Redis URL must use DB /1.", returncode=1)
+    return test_url
+
+
 @pytest.fixture(scope="session")
 def test_database_url() -> str:
     """Provide the test database URL."""
     return get_test_database_url()
+
+
+@pytest.fixture(scope="session")
+def test_redis_url() -> str:
+    """Provide the isolated test Redis URL on DB /1."""
+    return get_test_redis_url()
 
 
 @pytest.fixture(scope="session")
@@ -76,13 +104,44 @@ async def db_session(migrated_test_db: str) -> AsyncIterator[AsyncSession]:
 
 
 @pytest.fixture
-async def async_client(db_session: AsyncSession) -> AsyncIterator[httpx.AsyncClient]:
-    """Provide an HTTPX async client wired to the isolated test database."""
+async def test_redis(test_redis_url: str) -> AsyncIterator[Redis]:
+    """Provide an isolated Redis DB /1 client flushed via FLUSHDB per test."""
+    if urlsplit(test_redis_url).path != "/1":
+        pytest.exit("Refusing to flush non-test Redis DB.", returncode=1)
+
+    client = Redis.from_url(
+        test_redis_url,
+        decode_responses=True,
+        socket_connect_timeout=0.5,
+        socket_timeout=0.5,
+    )
+    if client.connection_pool.connection_kwargs.get("db") != 1:
+        await client.aclose()
+        pytest.exit("Redis client is not connected to test DB /1.", returncode=1)
+
+    await client.flushdb()
+    try:
+        yield client
+    finally:
+        await client.flushdb()
+        await client.aclose()
+
+
+@pytest.fixture
+async def async_client(
+    db_session: AsyncSession,
+    test_redis: Redis,
+) -> AsyncIterator[httpx.AsyncClient]:
+    """Provide an HTTPX async client wired to the isolated test DB and Redis DB /1."""
 
     async def override_get_db() -> AsyncIterator[AsyncSession]:
         yield db_session
 
+    def override_get_cache() -> UrlCache:
+        return UrlCache(test_redis)
+
     app.dependency_overrides[get_db] = override_get_db
+    app.dependency_overrides[get_cache] = override_get_cache
     try:
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:

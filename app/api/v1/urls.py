@@ -3,10 +3,12 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.deps import get_cache
 from app.core.config import Settings, get_settings
 from app.db.session import get_db
 from app.schemas.url import UrlCreateRequest, UrlCreateResponse
 from app.services import url_service
+from app.services.cache import UrlCache
 
 router = APIRouter(prefix="/urls", tags=["urls"])
 
@@ -15,6 +17,7 @@ router = APIRouter(prefix="/urls", tags=["urls"])
 async def create_short_url(
     payload: UrlCreateRequest,
     db: Annotated[AsyncSession, Depends(get_db)],
+    cache: Annotated[UrlCache, Depends(get_cache)],
     settings: Annotated[Settings, Depends(get_settings)],
 ) -> UrlCreateResponse:
     """Create a new short URL."""
@@ -23,6 +26,7 @@ async def create_short_url(
         session=db,
         long_url=payload.long_url,
         expires_at=payload.expires_at,
+        cache=cache,
     )
     return UrlCreateResponse(
         code=url.code,
