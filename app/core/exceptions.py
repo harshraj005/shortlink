@@ -61,3 +61,14 @@ class UnauthorizedError(AppError):
         message: str = "Authentication required.",
     ) -> None:
         super().__init__(status_code=401, code=code, message=message)
+
+
+class AliasTakenError(AppError):
+    """Raised when a requested custom alias is already taken."""
+
+    def __init__(
+        self,
+        code: str = "ALIAS_TAKEN",
+        message: str = "Custom alias is already taken.",
+    ) -> None:
+        super().__init__(status_code=409, code=code, message=message)
