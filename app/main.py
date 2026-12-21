@@ -3,14 +3,18 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 
+from app.api.v1.urls import router as urls_v1_router
 from app.core.config import get_settings
+from app.core.exceptions import AppError
 from app.db.session import create_engine_from_url, create_session_factory
+from app.redirect import router as redirect_router
 
 logger = logging.getLogger(__name__)
 
@@ -32,6 +36,26 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
 
 app = FastAPI(title="ShortLink", version="0.1.0", lifespan=lifespan)
+
+
+@app.exception_handler(AppError)
+async def app_error_handler(_request: Request, exc: AppError) -> JSONResponse:
+    """Render structured error responses for domain exceptions."""
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={"error": {"code": exc.code, "message": exc.message}},
+    )
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_error_handler(_request: Request, exc: RequestValidationError) -> JSONResponse:
+    """Render structured error responses for Pydantic request validation failures."""
+    first_error = exc.errors()[0] if exc.errors() else {}
+    message = first_error.get("msg", "Invalid request payload.")
+    return JSONResponse(
+        status_code=422,
+        content={"error": {"code": "VALIDATION_ERROR", "message": message}},
+    )
 
 
 @app.get("/health")
@@ -59,3 +83,9 @@ async def health_check(request: Request) -> JSONResponse:
         status_code=status_code,
         content={"status": overall, "db": db_status, "redis": redis_status},
     )
+
+
+app.include_router(urls_v1_router, prefix="/api/v1")
+
+# Register catch-all /{code} router LAST so it never shadows system or API routes.
+app.include_router(redirect_router)
