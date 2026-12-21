@@ -9,10 +9,13 @@ from app.services import url_service
 from app.services.code_generator import BASE62_ALPHABET, CODE_LENGTH, is_reserved_alias
 
 
-async def test_create_and_redirect_success(async_client: httpx.AsyncClient) -> None:
+async def test_create_and_redirect_success(
+    auth_client: httpx.AsyncClient,
+    async_client: httpx.AsyncClient,
+) -> None:
     """Creating a valid URL returns 201 and GET /{code} returns 302 with Location."""
     long_url = "https://example.com/articles/hello-world?ref=shortlink"
-    create_resp = await async_client.post("/api/v1/urls", json={"long_url": long_url})
+    create_resp = await auth_client.post("/api/v1/urls", json={"long_url": long_url})
 
     assert create_resp.status_code == 201
     data = create_resp.json()
@@ -28,10 +31,13 @@ async def test_create_and_redirect_success(async_client: httpx.AsyncClient) -> N
     assert redirect_resp.headers["location"] == long_url
 
 
-async def test_redirect_future_expiry_succeeds(async_client: httpx.AsyncClient) -> None:
+async def test_redirect_future_expiry_succeeds(
+    auth_client: httpx.AsyncClient,
+    async_client: httpx.AsyncClient,
+) -> None:
     """A link with expires_at in the future redirects with 302."""
     future = (datetime.now(UTC) + timedelta(hours=2)).isoformat()
-    create_resp = await async_client.post(
+    create_resp = await auth_client.post(
         "/api/v1/urls",
         json={"long_url": "http://example.org/future", "expires_at": future},
     )
@@ -119,17 +125,17 @@ async def test_redirect_disabled_or_deleted_returns_410(
     ],
 )
 async def test_create_invalid_or_private_url_returns_422(
-    async_client: httpx.AsyncClient,
+    auth_client: httpx.AsyncClient,
     bad_url: str,
 ) -> None:
     """Invalid schemes, oversized URLs, credentials, and private/localhost targets return 422."""
-    resp = await async_client.post("/api/v1/urls", json={"long_url": bad_url})
+    resp = await auth_client.post("/api/v1/urls", json={"long_url": bad_url})
     assert resp.status_code == 422
     assert resp.json()["error"]["code"] == "VALIDATION_ERROR"
 
 
 async def test_create_retries_on_code_collision_and_succeeds(
-    async_client: httpx.AsyncClient,
+    auth_client: httpx.AsyncClient,
     db_session: AsyncSession,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -140,13 +146,13 @@ async def test_create_retries_on_code_collision_and_succeeds(
     candidates = iter(["Collide", "Collide", "Fresh99"])
     monkeypatch.setattr(url_service, "generate_code", lambda: next(candidates))
 
-    resp = await async_client.post("/api/v1/urls", json={"long_url": "https://example.com/new"})
+    resp = await auth_client.post("/api/v1/urls", json={"long_url": "https://example.com/new"})
     assert resp.status_code == 201
     assert resp.json()["code"] == "Fresh99"
 
 
 async def test_create_returns_503_after_max_collision_retries(
-    async_client: httpx.AsyncClient,
+    auth_client: httpx.AsyncClient,
     db_session: AsyncSession,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -163,7 +169,7 @@ async def test_create_returns_503_after_max_collision_retries(
 
     monkeypatch.setattr(url_service, "generate_code", always_collide)
 
-    resp = await async_client.post("/api/v1/urls", json={"long_url": "https://example.com/fail"})
+    resp = await auth_client.post("/api/v1/urls", json={"long_url": "https://example.com/fail"})
     assert resp.status_code == 503
     assert resp.json()["error"]["code"] == "CODE_GENERATION_FAILED"
     assert attempts == url_service.MAX_CODE_ATTEMPTS

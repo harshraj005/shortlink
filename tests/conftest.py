@@ -13,6 +13,8 @@ from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
 from app.api.deps import get_cache
 from app.core.config import get_settings
+from app.core.security import SESSION_COOKIE_NAME, create_access_token, hash_password
+from app.db.models import User
 from app.db.session import create_engine_from_url, create_session_factory, get_db
 from app.main import app
 from app.services.cache import UrlCache
@@ -145,6 +147,48 @@ async def async_client(
     try:
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            yield client
+    finally:
+        app.dependency_overrides.clear()
+
+
+@pytest.fixture
+async def auth_user(db_session: AsyncSession) -> User:
+    """Create and persist an active test user."""
+    user = User(
+        email="tester@example.com",
+        password_hash=await hash_password("CorrectHorse!42"),
+    )
+    db_session.add(user)
+    await db_session.commit()
+    await db_session.refresh(user)
+    return user
+
+
+@pytest.fixture
+async def auth_client(
+    db_session: AsyncSession,
+    test_redis: Redis,
+    auth_user: User,
+) -> AsyncIterator[httpx.AsyncClient]:
+    """Provide an authenticated HTTPX async client with a valid session cookie."""
+
+    async def override_get_db() -> AsyncIterator[AsyncSession]:
+        yield db_session
+
+    def override_get_cache() -> UrlCache:
+        return UrlCache(test_redis)
+
+    app.dependency_overrides[get_db] = override_get_db
+    app.dependency_overrides[get_cache] = override_get_cache
+    token = create_access_token(auth_user.id, get_settings())
+    try:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(
+            transport=transport,
+            base_url="http://test",
+            cookies={SESSION_COOKIE_NAME: token},
+        ) as client:
             yield client
     finally:
         app.dependency_overrides.clear()
