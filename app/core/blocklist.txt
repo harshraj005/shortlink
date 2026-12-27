@@ -1,0 +1,5 @@
+# Domains blocked from shortening (exact match or parent domain match).
+# Lines starting with '#' and empty lines are ignored.
+malware.testing.google.test
+phishing.example.invalid
+evil-domain.test

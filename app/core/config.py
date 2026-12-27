@@ -25,6 +25,7 @@ class Settings(BaseSettings):
     REDIS_URL: str = "redis://localhost:6379/0"
 
     SAFE_BROWSING_API_KEY: str = ""
+    TRUSTED_PROXY_IPS: str = ""
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 60
 
 

@@ -5,6 +5,8 @@ from fastapi.responses import RedirectResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_analytics_publisher, get_cache
+from app.core.config import Settings, get_settings
+from app.core.rate_limit import get_client_ip, limit_redirect
 from app.db.session import get_db
 from app.services import url_service
 from app.services.analytics import AnalyticsPublisher
@@ -13,18 +15,18 @@ from app.services.cache import UrlCache
 router = APIRouter(tags=["redirect"])
 
 
-@router.get("/{code}")
+@router.get("/{code}", dependencies=[Depends(limit_redirect)])
 async def redirect_short_url(
     code: str,
     request: Request,
     db: Annotated[AsyncSession, Depends(get_db)],
     cache: Annotated[UrlCache, Depends(get_cache)],
     analytics: Annotated[AnalyticsPublisher, Depends(get_analytics_publisher)],
+    settings: Annotated[Settings, Depends(get_settings)],
 ) -> RedirectResponse:
     """Redirect visitor to the original long URL using HTTP 302."""
     url = await url_service.get_active_url(session=db, code=code, cache=cache)
-    # TODO(M7): Add TRUSTED_PROXY_IPS setting (explicit IPs/CIDRs only) before reading X-Forwarded-For.
-    client_ip = request.client.host if request.client else None
+    client_ip = get_client_ip(request, settings) or None
     await analytics.publish_click(
         url_id=url.id,
         referrer=request.headers.get("referer"),

@@ -153,8 +153,8 @@ Error shape: `{"error": {"code": "ALIAS_TAKEN", "message": "..."}}`. Status code
 
 ## 8. Security design
 
-- **URL validation:** only `http`/`https`, max 2048 chars, no credentials in URL, reject `localhost`, private/link-local/loopback IPs (including after DNS resolution) and the app's own domain (prevents redirect loops).
-- **Malicious links:** domain blocklist (file/DB), optional Google Safe Browsing check on create (key in `.env`), and an abuse report/disable path.
+- **URL validation:** only `http`/`https`, max 2048 chars, no credentials in URL, reject `localhost`, `*.local`, `*.internal`, private/link-local/loopback IPs (both literal and after async create-time DNS resolution), and the app's own domain (prevents redirect loops). DNS resolution errors/timeouts fail open so transient DNS glitches do not block valid links; create-time DNS checks do not prevent later DNS rebinding (mitigated because redirects return `302` to the visitor rather than fetching server-side).
+- **Malicious links:** domain blocklist (`app/core/blocklist.txt`), optional Google Safe Browsing Lookup API check on create (key in `.env`, 2 s timeout, fails open on timeout/5xx). Future work: migrate to the Safe Browsing Update API (local hash-prefix database) to eliminate per-create external API dependency.
 - **Rate limits (Redis):** create 30/hour/user; login 5/min/IP+email; redirects 300/min/IP (generous); global per-IP cap at the proxy.
 - **Auth:** argon2 hashing, httpOnly + Secure + SameSite=Lax cookie, CSRF token on UI forms, constant-time login failure messages.
 - **Privacy:** store only a salted hash of the visitor IP.
