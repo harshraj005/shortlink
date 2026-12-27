@@ -1,0 +1,184 @@
+import hashlib
+import ipaddress
+import json
+import logging
+import time
+from collections.abc import Awaitable, Callable
+from functools import lru_cache
+from typing import Annotated
+
+from fastapi import Depends, Request
+from redis.asyncio import Redis
+from redis.exceptions import RedisError
+
+from app.api.deps import get_current_user, get_redis
+from app.core.config import Settings, get_settings
+from app.core.exceptions import RateLimitError
+from app.db.models import User
+
+logger = logging.getLogger(__name__)
+
+CREATE_LIMIT = 30
+CREATE_WINDOW_SECONDS = 3600
+
+LOGIN_LIMIT = 5
+LOGIN_WINDOW_SECONDS = 60
+
+REDIRECT_LIMIT = 300
+REDIRECT_WINDOW_SECONDS = 60
+
+_INCR_WITH_EXPIRE_LUA = """
+local current = redis.call("INCR", KEYS[1])
+if current == 1 then
+    redis.call("EXPIRE", KEYS[1], ARGV[1])
+end
+return current
+"""
+
+
+@lru_cache(maxsize=16)
+def parse_trusted_proxies(
+    raw: str,
+) -> tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]:
+    """Parse comma-separated explicit IPs/CIDRs; reject wildcards like '*'."""
+    if not raw.strip():
+        return ()
+    networks: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
+    for item in raw.split(","):
+        candidate = item.strip()
+        if not candidate:
+            continue
+        if candidate == "*":
+            raise ValueError("TRUSTED_PROXY_IPS cannot contain '*'; specify explicit IPs or CIDRs.")
+        networks.append(ipaddress.ip_network(candidate, strict=False))
+    return tuple(networks)
+
+
+def _is_trusted_proxy(
+    ip_str: str,
+    trusted_networks: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...],
+) -> bool:
+    if not ip_str or not trusted_networks:
+        return False
+    try:
+        ip_obj = ipaddress.ip_address(ip_str.split("%", 1)[0])
+    except ValueError:
+        return False
+    return any(ip_obj in network for network in trusted_networks)
+
+
+def get_client_ip(request: Request, settings: Settings) -> str:
+    """Resolve client IP from direct peer, honoring X-Forwarded-For only for trusted proxies."""
+    peer_ip = request.client.host if request.client else ""
+    trusted_networks = parse_trusted_proxies(settings.TRUSTED_PROXY_IPS)
+    if not _is_trusted_proxy(peer_ip, trusted_networks):
+        return peer_ip
+
+    forwarded_for = request.headers.get("x-forwarded-for", "")
+    if not forwarded_for:
+        return peer_ip
+
+    hops = [part.strip() for part in forwarded_for.split(",") if part.strip()]
+    for hop in reversed(hops):
+        if not _is_trusted_proxy(hop, trusted_networks):
+            return hop
+
+    return hops[0] if hops else peer_ip
+
+
+async def check_rate_limit(
+    redis_client: Redis,
+    scope: str,
+    identifier: str,
+    limit: int,
+    window_seconds: int,
+) -> None:
+    """Enforce a Redis fixed-window limit; fail open if Redis is unavailable."""
+    now = int(time.time())
+    window_id = now // window_seconds
+    key = f"rl:{scope}:{identifier}:{window_id}"
+    try:
+        count = int(await redis_client.eval(_INCR_WITH_EXPIRE_LUA, 1, key, str(window_seconds)))
+    except (RedisError, OSError, TimeoutError, ValueError) as exc:
+        logger.warning("Redis rate limiter unavailable (%s): %s", scope, type(exc).__name__)
+        return
+
+    if count > limit:
+        retry_after = max(1, window_seconds - (now % window_seconds))
+        raise RateLimitError(retry_after=retry_after)
+
+
+def rate_limit_dependency(
+    scope: str,
+    limit: int,
+    window_seconds: int,
+    key_fn: Callable[[Request, Settings], Awaitable[str | None]],
+) -> Callable[..., Awaitable[None]]:
+    """Build a reusable FastAPI dependency for Redis-backed rate limiting."""
+
+    async def _dependency(
+        request: Request,
+        redis_client: Annotated[Redis, Depends(get_redis)],
+        settings: Annotated[Settings, Depends(get_settings)],
+    ) -> None:
+        identifier = await key_fn(request, settings)
+        if not identifier:
+            return
+        await check_rate_limit(
+            redis_client=redis_client,
+            scope=scope,
+            identifier=identifier,
+            limit=limit,
+            window_seconds=window_seconds,
+        )
+
+    return _dependency
+
+
+async def _redirect_key(request: Request, settings: Settings) -> str | None:
+    return get_client_ip(request, settings) or "unknown"
+
+
+async def _login_key(request: Request, settings: Settings) -> str | None:
+    try:
+        body = await request.body()
+        payload = json.loads(body) if body else {}
+    except (ValueError, UnicodeDecodeError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    email = payload.get("email")
+    if not isinstance(email, str) or not email.strip():
+        return None
+    client_ip = get_client_ip(request, settings) or "unknown"
+    raw_identity = f"{client_ip}|{email.strip().lower()}"
+    return hashlib.sha256(raw_identity.encode("utf-8")).hexdigest()[:32]
+
+
+limit_redirect = rate_limit_dependency(
+    scope="redirect",
+    limit=REDIRECT_LIMIT,
+    window_seconds=REDIRECT_WINDOW_SECONDS,
+    key_fn=_redirect_key,
+)
+
+limit_login = rate_limit_dependency(
+    scope="login",
+    limit=LOGIN_LIMIT,
+    window_seconds=LOGIN_WINDOW_SECONDS,
+    key_fn=_login_key,
+)
+
+
+async def limit_create_url(
+    redis_client: Annotated[Redis, Depends(get_redis)],
+    current_user: Annotated[User, Depends(get_current_user)],
+) -> None:
+    """Enforce 30 link creations per hour per authenticated user."""
+    await check_rate_limit(
+        redis_client=redis_client,
+        scope="create",
+        identifier=str(current_user.id),
+        limit=CREATE_LIMIT,
+        window_seconds=CREATE_WINDOW_SECONDS,
+    )

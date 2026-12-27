@@ -72,3 +72,27 @@ class AliasTakenError(AppError):
         message: str = "Custom alias is already taken.",
     ) -> None:
         super().__init__(status_code=409, code=code, message=message)
+
+
+class RateLimitError(AppError):
+    """Raised when a client exceeds a Redis rate limit."""
+
+    def __init__(
+        self,
+        retry_after: int,
+        code: str = "RATE_LIMITED",
+        message: str = "Too many requests. Please try again later.",
+    ) -> None:
+        super().__init__(status_code=429, code=code, message=message)
+        self.retry_after = max(1, retry_after)
+
+
+class ForbiddenError(AppError):
+    """Raised when CSRF validation fails or an action is forbidden."""
+
+    def __init__(
+        self,
+        code: str = "CSRF_FAILED",
+        message: str = "CSRF validation failed.",
+    ) -> None:
+        super().__init__(status_code=403, code=code, message=message)

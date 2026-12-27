@@ -5,6 +5,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_user
 from app.core.config import Settings, get_settings
+from app.core.rate_limit import limit_login
 from app.core.security import SESSION_COOKIE_NAME, create_access_token, is_secure_cookie
 from app.db.models import User
 from app.db.session import get_db
@@ -27,7 +28,7 @@ async def register(
     )
 
 
-@router.post("/login", response_model=UserResponse)
+@router.post("/login", response_model=UserResponse, dependencies=[Depends(limit_login)])
 async def login(
     payload: LoginRequest,
     response: Response,

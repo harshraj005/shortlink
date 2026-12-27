@@ -1,6 +1,8 @@
 from typing import Annotated
 
+import httpx
 from fastapi import Depends, Request
+from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings, get_settings
@@ -13,9 +15,19 @@ from app.services.analytics import AnalyticsPublisher
 from app.services.cache import UrlCache
 
 
+def get_redis(request: Request) -> Redis:
+    """Return the application's async Redis client."""
+    return request.app.state.redis
+
+
+def get_http_client(request: Request) -> httpx.AsyncClient | None:
+    """Return shared httpx AsyncClient from app state if initialized."""
+    return getattr(request.app.state, "http_client", None)
+
+
 def get_cache(request: Request) -> UrlCache:
     """Provide a UrlCache backed by the application's Redis client."""
-    return UrlCache(request.app.state.redis)
+    return UrlCache(get_redis(request))
 
 
 def get_analytics_publisher(
@@ -23,7 +35,7 @@ def get_analytics_publisher(
     settings: Annotated[Settings, Depends(get_settings)],
 ) -> AnalyticsPublisher:
     """Provide an AnalyticsPublisher backed by Redis and IP_HASH_SALT."""
-    return AnalyticsPublisher(request.app.state.redis, settings.IP_HASH_SALT)
+    return AnalyticsPublisher(get_redis(request), settings.IP_HASH_SALT)
 
 
 def _extract_token(request: Request) -> str | None:

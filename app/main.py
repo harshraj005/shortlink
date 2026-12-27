@@ -2,6 +2,7 @@ import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
+import httpx
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
@@ -13,7 +14,8 @@ from sqlalchemy.exc import SQLAlchemyError
 from app.api.v1.auth import router as auth_v1_router
 from app.api.v1.urls import router as urls_v1_router
 from app.core.config import get_settings
-from app.core.exceptions import AppError
+from app.core.exceptions import AppError, RateLimitError
+from app.core.security_headers import SecurityHeadersAndCsrfMiddleware
 from app.db.session import create_engine_from_url, create_session_factory
 from app.redirect import router as redirect_router
 
@@ -22,7 +24,7 @@ logger = logging.getLogger(__name__)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-    """Manage database engine and Redis client lifecycle."""
+    """Manage database engine, Redis client, and shared HTTP client lifecycle."""
     settings = get_settings()
     engine = create_engine_from_url(settings.DATABASE_URL)
     redis_client = Redis.from_url(
@@ -31,17 +33,31 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         socket_connect_timeout=0.5,
         socket_timeout=0.5,
     )
+    http_client = httpx.AsyncClient(timeout=2.0)
     app.state.db_engine = engine
     app.state.session_factory = create_session_factory(engine)
     app.state.redis = redis_client
+    app.state.http_client = http_client
     try:
         yield
     finally:
+        await http_client.aclose()
         await redis_client.aclose()
         await engine.dispose()
 
 
 app = FastAPI(title="ShortLink", version="0.1.0", lifespan=lifespan)
+app.add_middleware(SecurityHeadersAndCsrfMiddleware)
+
+
+@app.exception_handler(RateLimitError)
+async def rate_limit_error_handler(_request: Request, exc: RateLimitError) -> JSONResponse:
+    """Render 429 rate-limit responses with Retry-After header."""
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={"error": {"code": exc.code, "message": exc.message}},
+        headers={"Retry-After": str(exc.retry_after)},
+    )
 
 
 @app.exception_handler(AppError)

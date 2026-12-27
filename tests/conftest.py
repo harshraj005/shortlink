@@ -11,12 +11,13 @@ from sqlalchemy import text
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
-from app.api.deps import get_analytics_publisher, get_cache
+from app.api.deps import get_analytics_publisher, get_cache, get_redis
 from app.core.config import get_settings
 from app.core.security import SESSION_COOKIE_NAME, create_access_token, hash_password
 from app.db.models import User
 from app.db.session import create_engine_from_url, create_session_factory, get_db
 from app.main import app
+from app.services import url_validator
 from app.services.analytics import AnalyticsPublisher
 from app.services.cache import UrlCache
 
@@ -130,6 +131,16 @@ async def test_redis(test_redis_url: str) -> AsyncIterator[Redis]:
         await client.aclose()
 
 
+@pytest.fixture(autouse=True)
+def _mock_public_dns(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Prevent real external DNS lookups across the test suite."""
+
+    async def _public_ip(_host: str) -> list[str]:
+        return ["93.184.216.34"]
+
+    monkeypatch.setattr(url_validator, "resolve_hostname", _public_ip)
+
+
 @pytest.fixture
 async def async_client(
     db_session: AsyncSession,
@@ -147,6 +158,7 @@ async def async_client(
         return AnalyticsPublisher(test_redis, get_settings().IP_HASH_SALT)
 
     app.dependency_overrides[get_db] = override_get_db
+    app.dependency_overrides[get_redis] = lambda: test_redis
     app.dependency_overrides[get_cache] = override_get_cache
     app.dependency_overrides[get_analytics_publisher] = override_get_analytics
     try:
@@ -188,6 +200,7 @@ async def auth_client(
         return AnalyticsPublisher(test_redis, get_settings().IP_HASH_SALT)
 
     app.dependency_overrides[get_db] = override_get_db
+    app.dependency_overrides[get_redis] = lambda: test_redis
     app.dependency_overrides[get_cache] = override_get_cache
     app.dependency_overrides[get_analytics_publisher] = override_get_analytics
     token = create_access_token(auth_user.id, get_settings())

@@ -1,12 +1,14 @@
 import math
 from typing import Annotated, Literal
 
+import httpx
 from fastapi import APIRouter, Depends, Query, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import get_cache, get_current_user
+from app.api.deps import get_cache, get_current_user, get_http_client
 from app.core.config import Settings, get_settings
 from app.core.exceptions import AppError
+from app.core.rate_limit import limit_create_url
 from app.db.models import Url, User
 from app.db.session import get_db
 from app.schemas.analytics import UrlAnalyticsResponse
@@ -20,6 +22,7 @@ from app.schemas.url import (
 from app.services import analytics as analytics_service
 from app.services import url_service
 from app.services.cache import UrlCache
+from app.services.url_validator import validate_url_target
 
 router = APIRouter(prefix="/urls", tags=["urls"])
 
@@ -43,15 +46,22 @@ def _to_detail_response(url: Url, settings: Settings) -> UrlDetailResponse:
     )
 
 
-@router.post("", response_model=UrlCreateResponse, status_code=status.HTTP_201_CREATED)
+@router.post(
+    "",
+    response_model=UrlCreateResponse,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(limit_create_url)],
+)
 async def create_short_url(
     payload: UrlCreateRequest,
     db: Annotated[AsyncSession, Depends(get_db)],
     cache: Annotated[UrlCache, Depends(get_cache)],
     settings: Annotated[Settings, Depends(get_settings)],
     current_user: Annotated[User, Depends(get_current_user)],
+    http_client: Annotated[httpx.AsyncClient | None, Depends(get_http_client)],
 ) -> UrlCreateResponse:
     """Create a new short URL owned by the authenticated user."""
+    await validate_url_target(payload.long_url, settings, http_client=http_client)
     url = await url_service.create_url(
         session=db,
         long_url=payload.long_url,
