@@ -33,7 +33,7 @@ These rules apply to every task in this workspace. Follow them strictly.
 - Use `datetime` with timezone (UTC) everywhere.
 
 ## 5. Performance rules (redirect path is sacred)
-- `GET /{code}` must do at most: one Redis GET (or one indexed DB read on miss), one non-blocking stream push, one 302 response.
+- `GET /{code}` must execute at most one atomic Redis Lua round trip (rate limit + cache lookup + conditional `XADD clicks`, with `url:{code}` taking precedence over `miss:{code}`), falling back to at most one indexed DB read on miss or Redis error, and return one `302` response (or `503` + `Retry-After` if PostgreSQL is unavailable).
 - Never write to Postgres synchronously on the redirect path.
 - Analytics or cache failures must never fail a redirect.
 - Use `302`, not `301`.

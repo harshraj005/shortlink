@@ -51,11 +51,14 @@ flowchart LR
 4. Return `short_url`. Optionally warm the cache.
 
 ### Redirect (hot path)
-1. `GET /{code}` → look up `url:{code}` in Redis.
-2. **Hit:** check status/expiry from the cached payload and redirect `302`.
-3. **Miss:** query Postgres, populate Redis (TTL = min(24h, time-to-expiry)), redirect. Negative-cache unknown codes briefly (60 s) to stop scan abuse.
-4. Push a click event to the Redis Stream (fire-and-forget). If Redis is down, skip analytics but still redirect.
-5. Disabled/deleted/expired → **410**. Unknown → **404**.
+1. `GET /{code}` → execute a single atomic Redis Lua round trip (`app/services/redirect_hot_path.py`):
+   - Enforce fixed-window per-IP rate limiting (`INCR` + `EXPIRE` on `rl:redirect:{ip}:{window}`).
+   - Look up `url:{code}` (takes precedence over `miss:{code}`).
+   - If `url:{code}` is `active` with `expires_at == null`, atomically `XADD clicks` (`MAXLEN ~ 1,000,000`) and return `302`.
+   - If `url:{code}` has `expires_at != null` (or non-active status), return `HIT_NEEDS_CHECK` so Python validates UTC expiry (returning `410` if expired/disabled or calling `publish_click()` then `302` if still active).
+   - If `miss:{code}` is present → **404**.
+2. **Miss or Redis error:** fall back to Postgres (indexed lookup on `code`), populate Redis (TTL = min(24h, time-to-expiry)), publish the click (fire-and-forget), and redirect `302`. Negative-cache unknown codes briefly (60 s) to stop scan abuse.
+3. Disabled/deleted/expired → **410**. Unknown → **404**. PostgreSQL unavailable (connection/DNS/pool timeout errors) → **503** with `Retry-After: 2`.
 
 ### Disable / delete
 Update Postgres, then **delete the Redis key** (or write a tombstone) so the change takes effect immediately.
@@ -124,9 +127,16 @@ CREATE INDEX idx_clicks_url_time ON click_events (url_id, clicked_at DESC);
 | `url:{code}` | JSON `{long_url, status, expires_at, id}` | ≤ 24 h, capped at link expiry |
 | `miss:{code}` | `1` (negative cache) | 60 s |
 | `rl:{scope}:{identifier}:{window}` | counter | window length |
-| `clicks` (Stream) | click event fields | trimmed (MAXLEN ~ 1M) |
+| `clicks` (Stream) | click event fields | no TTL; trimmed (`MAXLEN ~ 1,000,000`) |
 
-Eviction policy: `allkeys-lru` with a memory limit.
+Eviction policy: `volatile-lru` with `--maxmemory 512mb` (Compose default). Every non-stream key written by the app (`url:{code}`, `miss:{code}`, `rl:*`) sets a positive TTL so it is eligible for LRU eviction; `clicks` has no TTL so Redis will not evict unprocessed click events under memory pressure.
+
+**Stream buffer sizing:** Measured payload overhead is `~148 bytes/event`, so `MAXLEN ~ 1,000,000` requires `~141 MiB`:
+- At `1,200 rps` (avg target): **~13.9 min** buffer.
+- At `2,331 rps` (measured warm peak on dev laptop): **~7.1 min** buffer.
+- At `5,000 rps` (peak design target): **~3.3 min** buffer.
+
+In production, isolate `clicks` on a dedicated Redis instance configured with `noeviction` so cache growth and analytics durability never contend for the same memory ceiling.
 
 ## 7. API design
 
@@ -167,6 +177,8 @@ Error shape: `{"error": {"code": "ALIAS_TAKEN", "message": "..."}}`. Status code
 
 - Stateless app instances behind a load balancer; health checks on `/health`.
 - Redis failure → fall back to Postgres (slower but correct). Analytics failure → drop events, never fail the redirect.
+- Redis `volatile-lru` (`512mb`) ensures cache and rate-limit keys (all with TTLs) absorb memory pressure while the TTL-free `clicks` stream is protected from LRU eviction.
+- PostgreSQL unavailability (connection refused/reset, DNS lookup failures during restarts, or pool timeouts) returns `503 Service Unavailable` with `Retry-After: 2` (JSON for API/default, HTML `errors/503.html` for browsers) instead of `500`.
 - Postgres: backups + PITR, then a streaming replica for failover and read scaling.
 - Consumer groups (with `XAUTOCLAIM` recovery for dead consumers) and commit-then-`XACK` ordering provide at-least-once analytics delivery across worker restarts; a crash between Postgres `COMMIT` and Redis `XACK` may replay that batch and slightly overcount `click_count`.
 - Cache invalidation on every mutation to keep "short URL → correct URL" invariant.

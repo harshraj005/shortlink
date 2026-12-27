@@ -57,7 +57,13 @@ async def verify(
         async with session_factory() as session:
             final_clicks = int(
                 await session.scalar(
-                    text("SELECT COALESCE(SUM(click_count), 0) FROM urls WHERE code LIKE 'lt____'")
+                    text("SELECT COALESCE(SUM(click_count), 0) FROM urls WHERE code LIKE 'lt_%'")
+                )
+                or 0
+            )
+            pg_conns = int(
+                await session.scalar(
+                    text("SELECT count(*) FROM pg_stat_activity WHERE datname = current_database()")
                 )
                 or 0
             )
@@ -77,6 +83,7 @@ async def verify(
                     "keyspace_misses_delta": misses_delta,
                     "cache_hit_ratio": round(hit_ratio, 4),
                     "used_memory_human": mem_after.get("used_memory_human"),
+                    "pg_active_connections": pg_conns,
                 },
                 indent=2,
             )

@@ -73,9 +73,14 @@ Full schema is in `ARCHITECTURE.md`. Tables: `users`, `urls`, `click_events`.
 
 ## 7. Success criteria for the MVP
 
-- All "Must" requirements pass automated tests.
+- All "Must" requirements pass automated tests (`126 passed`, `87.54%` branch coverage on `app/services`, zero `# pragma: no cover`).
 - Load test on a laptop/dev box sustains ≥ 1,000 redirects/sec with cache warm and p95 < 50 ms.
-- Killing Redis does not break redirects (falls back to Postgres).
+  - **Measured** (`AMD Ryzen 5 5625U`, 6 cores / 12 threads, `14 GiB` RAM, Linux `7.0.0-38-generic`, Docker `29.10.0`, 4 Uvicorn workers, Locust `--processes 4`, Zipf `s=1.2` over 2,000 warmed codes + 2% unknown):
+    - **Warm peak (`u=80`, 20s, 1-RTT Lua):** `2,330.99` `GET /{code}` rps (`2,378.96` agg), p50 `30 ms`, p95 `44 ms`, p99 `69 ms`, `0.00%` failures — **meets ≥ 1,000 rps and p95 < 50 ms** (p99 exceeds the `50 ms` stretch target in §4).
+    - **Fixed-rate (`u=120`, `LOADTEST_PER_USER_RPS=10`, 30s):** `1,151.61` `GET /{code}` rps (`1,177.56` agg, `1,199.50` steady-state), p50 `18 ms`, p95 `47 ms`, p99 `90 ms`, `0.00%` failures; `34,620 / 34,620` clicks reconciled.
+    - **Saturation spike (`u=200`, 15s, unbounded):** `1,824.78` `GET /{code}` rps (`1,860.54` agg), p50 `97 ms`, p95 `150 ms`, p99 `180 ms` (`230 ms` agg), `0.00%` failures — p99 degrades under saturation, and the `5,000 rps` peak design target requires horizontal scaling beyond this single dev laptop.
+    - Full `10-min` fixed-rate and `30–60-min` soak runs have **not** been executed yet.
+- Killing Redis does not break redirects (falls back to Postgres; verified live: `5,439` reqs, `0.00%` failures). Stopping Postgres returns `503` + `Retry-After: 2` on cache misses (verified live for JSON and HTML after adding `socket.gaierror` handling).
 - No secrets in git history; `.env` ignored.
 
 ## 8. Project milestones (summary)

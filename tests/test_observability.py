@@ -1,5 +1,6 @@
 import json
 import logging
+import socket
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock
 
@@ -7,17 +8,21 @@ import httpx
 import pytest
 from redis.asyncio import Redis
 from redis.exceptions import ConnectionError as RedisConnectionError
+from sqlalchemy import func, select
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_http_client
 from app.core.config import Settings, get_settings
 from app.core.exceptions import RateLimitError, UrlNotFoundError
 from app.core.logging import JsonLogFormatter, configure_logging
-from app.db.models import Url
+from app.db.models import ClickEvent, Url
+from app.db.session import create_engine_from_url, create_session_factory
 from app.main import app
 from app.services.analytics import CLICKS_STREAM_KEY
 from app.services.cache import miss_key, url_key
 from app.services.redirect_hot_path import execute_redirect_hot_path
+from app.worker.analytics_worker import AnalyticsWorker
 
 
 def test_default_redirect_rate_limit_remains_300_per_minute() -> None:
@@ -236,3 +241,114 @@ async def test_redirect_hot_path_lua_handles_hit_expiry_miss_rl_and_error(
         ip_hash_salt="salt",
     )
     assert fallback == ("MISS", None)
+
+
+async def test_all_non_stream_redis_keys_have_ttl_and_stream_has_none(
+    auth_client: httpx.AsyncClient,
+    async_client: httpx.AsyncClient,
+    test_redis: Redis,
+) -> None:
+    """Every non-stream Redis key written by ShortLink has a TTL; clicks stream has no TTL."""
+    await auth_client.post(
+        "/api/v1/urls",
+        json={"long_url": "https://example.com/ttl-check", "custom_alias": "ttlchk1"},
+    )
+    # 1st miss -> populates url:ttlchk1, rl:redirect:*, and clicks stream.
+    assert (await async_client.get("/ttlchk1", follow_redirects=False)).status_code == 302
+    # 2nd hit -> warm cache + XADD.
+    assert (await async_client.get("/ttlchk1", follow_redirects=False)).status_code == 302
+    # Unknown code -> populates miss:ttlmiss1.
+    assert (await async_client.get("/ttlmiss1", follow_redirects=False)).status_code == 404
+
+    keys = [key async for key in test_redis.scan_iter(match="*")]
+    assert CLICKS_STREAM_KEY in keys
+    assert url_key("ttlchk1") in keys
+    assert miss_key("ttlmiss1") in keys
+
+    for key in keys:
+        ttl = await test_redis.ttl(key)
+        if key == CLICKS_STREAM_KEY:
+            assert ttl == -1, f"clicks stream must not expire (got ttl={ttl})"
+        else:
+            assert ttl > 0, f"non-stream key {key!r} must have a positive TTL (got ttl={ttl})"
+
+
+async def test_future_expiry_link_records_all_clicks_after_worker_flush(
+    auth_client: httpx.AsyncClient,
+    async_client: httpx.AsyncClient,
+    db_session: AsyncSession,
+    test_redis: Redis,
+    migrated_test_db: str,
+) -> None:
+    """Links with a future expires_at record every click on both cache miss and cache hits."""
+    future = (datetime.now(UTC) + timedelta(hours=1)).isoformat()
+    create_resp = await auth_client.post(
+        "/api/v1/urls",
+        json={
+            "long_url": "https://example.com/expiring-tracked",
+            "custom_alias": "exptrk1",
+            "expires_at": future,
+        },
+    )
+    assert create_resp.status_code == 201
+
+    total_visits = 4
+    for _ in range(total_visits):
+        resp = await async_client.get("/exptrk1", follow_redirects=False)
+        assert resp.status_code == 302
+
+    engine = create_engine_from_url(migrated_test_db)
+    try:
+        worker = AnalyticsWorker(
+            redis_client=test_redis,
+            session_factory=create_session_factory(engine),
+            consumer_name="expiry-click-worker",
+            claim_min_idle_ms=0,
+        )
+        assert await worker.process_once() == total_visits
+    finally:
+        await engine.dispose()
+
+    db_session.expire_all()
+    url_row = (await db_session.execute(select(Url).where(Url.code == "exptrk1"))).scalar_one()
+    assert url_row.click_count == total_visits
+    event_count = await db_session.scalar(
+        select(func.count()).select_from(ClickEvent).where(ClickEvent.url_id == url_row.id)
+    )
+    assert event_count == total_visits
+
+
+async def test_db_unavailable_returns_503_with_retry_after(
+    async_client: httpx.AsyncClient,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Database connection failures return 503 + Retry-After (JSON and HTML)."""
+
+    async def raise_db_down(*_args: object, **_kwargs: object) -> object:
+        raise OperationalError("SELECT 1", {}, ConnectionRefusedError("postgres down"))
+
+    monkeypatch.setattr(db_session, "execute", raise_db_down)
+
+    json_resp = await async_client.get("/colddb1", follow_redirects=False)
+    assert json_resp.status_code == 503
+    assert int(json_resp.headers["retry-after"]) >= 1
+    assert json_resp.json()["error"]["code"] == "SERVICE_UNAVAILABLE"
+
+    html_resp = await async_client.get(
+        "/colddb2",
+        headers={"Accept": "text/html"},
+        follow_redirects=False,
+    )
+    assert html_resp.status_code == 503
+    assert int(html_resp.headers["retry-after"]) >= 1
+    assert "Service temporarily unavailable" in html_resp.text
+
+    async def raise_dns_down(*_args: object, **_kwargs: object) -> object:
+        raise socket.gaierror(-3, "Temporary failure in name resolution")
+
+    monkeypatch.setattr(db_session, "execute", raise_dns_down)
+    gai_resp = await async_client.get("/colddb3", follow_redirects=False)
+    assert gai_resp.status_code == 503
+    assert int(gai_resp.headers["retry-after"]) >= 1
+    assert gai_resp.json()["error"]["code"] == "SERVICE_UNAVAILABLE"

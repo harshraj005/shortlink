@@ -1,8 +1,10 @@
 import logging
+import socket
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
 
+import asyncpg
 import httpx
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
@@ -11,7 +13,14 @@ from fastapi.staticfiles import StaticFiles
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
 from sqlalchemy import text
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import (
+    InterfaceError,
+    OperationalError,
+    SQLAlchemyError,
+)
+from sqlalchemy.exc import (
+    TimeoutError as SQLAlchemyTimeoutError,
+)
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.responses import Response
 
@@ -103,6 +112,33 @@ async def http_exception_handler(request: Request, exc: StarletteHTTPException) 
     return JSONResponse(
         status_code=exc.status_code,
         content={"error": {"code": "HTTP_ERROR", "message": str(exc.detail)}},
+    )
+
+
+@app.exception_handler(OperationalError)
+@app.exception_handler(InterfaceError)
+@app.exception_handler(SQLAlchemyTimeoutError)
+@app.exception_handler(asyncpg.PostgresConnectionError)
+@app.exception_handler(asyncpg.CannotConnectNowError)
+@app.exception_handler(ConnectionRefusedError)
+@app.exception_handler(ConnectionResetError)
+@app.exception_handler(BrokenPipeError)
+@app.exception_handler(socket.gaierror)
+async def db_unavailable_error_handler(request: Request, exc: Exception) -> Response:
+    """Return 503 + Retry-After when PostgreSQL is unreachable or restarting."""
+    logger.warning("Database unavailable: %s", type(exc).__name__)
+    retry_after = 2
+    if _wants_html(request):
+        return render_error_html(request, 503, get_settings(), retry_after=retry_after)
+    return JSONResponse(
+        status_code=503,
+        content={
+            "error": {
+                "code": "SERVICE_UNAVAILABLE",
+                "message": "Database temporarily unavailable. Please try again.",
+            }
+        },
+        headers={"Retry-After": str(retry_after)},
     )
 
 

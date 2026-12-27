@@ -100,11 +100,12 @@ def render_error_html(
     settings: Settings,
     retry_after: int | None = None,
 ) -> HTMLResponse:
-    """Render a public HTML error page (404, 410, or 429) with UI CSP headers."""
+    """Render a public HTML error page (404, 410, 429, or 503) with UI CSP headers."""
     template_map = {
         404: "errors/404.html",
         410: "errors/410.html",
         429: "errors/429.html",
+        503: "errors/503.html",
     }
     template_name = template_map.get(status_code, "errors/404.html")
     csrf_token, needs_cookie = ensure_csrf_token(request, settings.SECRET_KEY)
