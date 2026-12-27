@@ -367,3 +367,22 @@ async def test_cross_user_analytics_page_returns_404_html(
     resp = await async_client.get("/dashboard/links/ownweb1")
     assert resp.status_code == 404
     assert "This short link doesn't exist." in resp.text
+
+
+async def test_favicon_assets_and_html_links(async_client: httpx.AsyncClient) -> None:
+    """Favicon routes and static icon assets return 200 and are linked from base.html."""
+    page = await async_client.get("/")
+    assert page.status_code == 200
+    assert 'href="/favicon.ico"' in page.text
+    assert 'href="/static/favicon-32x32.png"' in page.text
+    assert 'href="/static/apple-touch-icon.png"' in page.text
+
+    for path, expected_type in (
+        ("/favicon.ico", "image/x-icon"),
+        ("/static/favicon-32x32.png", "image/png"),
+        ("/static/apple-touch-icon.png", "image/png"),
+    ):
+        resp = await async_client.get(path)
+        assert resp.status_code == 200
+        assert expected_type in resp.headers["content-type"]
+        assert len(resp.content) > 0

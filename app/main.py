@@ -6,7 +6,7 @@ from pathlib import Path
 import httpx
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
@@ -146,6 +146,12 @@ async def validation_error_handler(_request: Request, exc: RequestValidationErro
         status_code=422,
         content={"error": {"code": "VALIDATION_ERROR", "message": message}},
     )
+
+
+@app.get("/favicon.ico", include_in_schema=False)
+async def favicon() -> FileResponse:
+    """Serve the site favicon directly so it never hits the /{code} redirect route."""
+    return FileResponse(STATIC_DIR / "favicon.ico", media_type="image/x-icon")
 
 
 @app.get("/health")
