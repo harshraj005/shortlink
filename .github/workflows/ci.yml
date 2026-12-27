@@ -1,0 +1,83 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint-and-test:
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: shortlink
+          POSTGRES_PASSWORD: ci-ephemeral-password
+          POSTGRES_DB: shortlink
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U shortlink"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install ".[dev]"
+
+      - name: Generate ephemeral CI secrets
+        run: |
+          python -c "import secrets; print('SECRET_KEY=' + secrets.token_urlsafe(48)); print('IP_HASH_SALT=' + secrets.token_urlsafe(32))" >> "$GITHUB_ENV"
+
+      - name: Ruff lint and format check
+        run: |
+          ruff check .
+          ruff format --check .
+
+      - name: Run migrations and pytest with branch coverage
+        env:
+          ENV: test
+          BASE_URL: http://localhost:8000
+          DATABASE_URL: postgresql+asyncpg://shortlink:ci-ephemeral-password@localhost:5432/shortlink
+          TEST_DATABASE_URL: postgresql+asyncpg://shortlink:ci-ephemeral-password@localhost:5432/shortlink_test
+          REDIS_URL: redis://localhost:6379/0
+          TEST_REDIS_URL: redis://localhost:6379/1
+          SAFE_BROWSING_API_KEY: ""
+          TRUSTED_PROXY_IPS: ""
+        run: |
+          alembic upgrade head
+          pytest --cov=app/services --cov-branch --cov-fail-under=80 --cov-report=term-missing
+
+      - name: Dependency vulnerability audit (optional)
+        continue-on-error: true
+        run: |
+          pip install pip-audit
+          pip-audit

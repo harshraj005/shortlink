@@ -1,5 +1,10 @@
-# Infrastructure for local development.
-# The `app` and `worker` services are added by the agent in M0 and M6.
+# Infrastructure and application services for ShortLink.
+# Pool sizing invariant (Postgres default max_connections=100):
+#   UVICORN_WORKERS * (DB_POOL_SIZE + DB_MAX_OVERFLOW)
+#     + (WORKER_DB_POOL_SIZE + WORKER_DB_MAX_OVERFLOW) < 100
+#   Default: 4 * (8 + 8) + (4 + 4) = 72 < 100 (28 connections headroom).
+# Redis default maxclients=10000:
+#   4 * 100 + 20 = 420 << 10000.
 services:
   postgres:
     image: postgres:16-alpine
@@ -19,7 +24,7 @@ services:
 
   redis:
     image: redis:7-alpine
-    command: ["redis-server", "--maxmemory", "256mb", "--maxmemory-policy", "allkeys-lru"]
+    command: ["redis-server", "--maxmemory", "512mb", "--maxmemory-policy", "volatile-lru"]
     ports:
       - "6379:6379"
     volumes:
@@ -31,12 +36,15 @@ services:
       retries: 10
 
   app:
-    build: .
+    build:
+      context: .
+      target: runtime
     env_file:
       - .env
     environment:
       DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-shortlink}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-shortlink}
       REDIS_URL: redis://redis:6379/0
+      UVICORN_WORKERS: ${UVICORN_WORKERS:-4}
     ports:
       - "8000:8000"
     depends_on:
@@ -46,13 +54,17 @@ services:
         condition: service_healthy
 
   worker:
-    build: .
+    build:
+      context: .
+      target: runtime
     command: ["python", "-m", "app.worker.analytics_worker"]
     env_file:
       - .env
     environment:
       DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-shortlink}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-shortlink}
       REDIS_URL: redis://redis:6379/0
+    healthcheck:
+      disable: true
     depends_on:
       postgres:
         condition: service_healthy

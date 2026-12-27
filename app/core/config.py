@@ -28,6 +28,24 @@ class Settings(BaseSettings):
     TRUSTED_PROXY_IPS: str = ""
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 60
 
+    LOG_LEVEL: str = "INFO"
+    REDIRECT_RATE_LIMIT_PER_MIN: int = 300
+    UVICORN_WORKERS: int = 4
+
+    # Pool sizing invariant (Postgres default max_connections = 100):
+    # UVICORN_WORKERS * (DB_POOL_SIZE + DB_MAX_OVERFLOW)
+    #   + (WORKER_DB_POOL_SIZE + WORKER_DB_MAX_OVERFLOW) < 100
+    # Default: 4 * (8 + 8) + (4 + 4) = 72 < 100 (28 headroom).
+    DB_POOL_SIZE: int = 8
+    DB_MAX_OVERFLOW: int = 8
+    WORKER_DB_POOL_SIZE: int = 4
+    WORKER_DB_MAX_OVERFLOW: int = 4
+
+    # Redis default maxclients = 10000:
+    # Default: 4 * 100 + 20 = 420 << 10000.
+    REDIS_MAX_CONNECTIONS: int = 100
+    WORKER_REDIS_MAX_CONNECTIONS: int = 20
+
 
 @lru_cache
 def get_settings() -> Settings:

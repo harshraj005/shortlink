@@ -302,6 +302,34 @@ async def test_redirect_rate_limit_and_redis_down_fail_open(
     assert fail_open_resp.status_code == 302
 
 
+async def test_create_and_login_rate_limits_fail_open_when_redis_down(
+    auth_client: httpx.AsyncClient,
+    async_client: httpx.AsyncClient,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Create and login rate limits explicitly fail open with a warning when Redis is down."""
+    broken_redis = AsyncMock(spec=Redis)
+    broken_redis.eval.side_effect = RedisConnectionError("redis down")
+    broken_redis.delete.side_effect = RedisConnectionError("redis down")
+    app.dependency_overrides[get_redis] = lambda: broken_redis
+
+    with caplog.at_level(logging.WARNING):
+        create_resp = await auth_client.post(
+            "/api/v1/urls",
+            json={"long_url": "https://example.com/redis-down-create"},
+        )
+        assert create_resp.status_code == 201
+
+        login_resp = await async_client.post(
+            "/api/v1/auth/login",
+            json={"email": "nobody@example.com", "password": "WrongPassword!1"},
+        )
+        assert login_resp.status_code == 401
+
+    assert "scope=create, fail_open=True" in caplog.text
+    assert "scope=login, fail_open=True" in caplog.text
+
+
 def _make_request(peer_ip: str, xff: str | None = None) -> Request:
     headers = [(b"x-forwarded-for", xff.encode())] if xff is not None else []
     scope = {

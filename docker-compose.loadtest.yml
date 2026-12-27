@@ -1,0 +1,14 @@
+# ==============================================================================
+# WARNING: FOR SYNTHETIC SINGLE-IP BENCHMARKS ONLY.
+# NEVER USE THIS COMPOSE OVERRIDE IN PRODUCTION OR ANY SHARED ENVIRONMENT.
+# It raises REDIRECT_RATE_LIMIT_PER_MIN to disable per-IP throttling for Locust.
+#
+# Usage:
+#   docker compose -f docker-compose.yml -f docker-compose.loadtest.yml up -d --build
+# Always restore defaults afterwards:
+#   docker compose up -d
+# ==============================================================================
+services:
+  app:
+    environment:
+      REDIRECT_RATE_LIMIT_PER_MIN: "1000000"

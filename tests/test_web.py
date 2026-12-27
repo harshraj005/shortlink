@@ -67,8 +67,9 @@ async def test_csp_differs_between_html_ui_and_json_api(
     html_resp = await async_client.get("/")
     api_resp = await async_client.get("/NoSuchLink", follow_redirects=False)
 
-    assert "script-src 'self' https://cdn.tailwindcss.com https://unpkg.com" in (
-        html_resp.headers["content-security-policy"]
+    assert (
+        "script-src 'self' https://cdn.tailwindcss.com https://unpkg.com"
+        in (html_resp.headers["content-security-policy"])
     )
     assert api_resp.headers["content-security-policy"] == API_CSP_HEADER
 

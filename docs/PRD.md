@@ -73,9 +73,14 @@ Full schema is in `ARCHITECTURE.md`. Tables: `users`, `urls`, `click_events`.
 
 ## 7. Success criteria for the MVP
 
-- All "Must" requirements pass automated tests.
+- All "Must" requirements pass automated tests (`128 passed`, `87.54%` branch coverage on `app/services`, zero `# pragma: no cover`).
 - Load test on a laptop/dev box sustains ≥ 1,000 redirects/sec with cache warm and p95 < 50 ms.
-- Killing Redis does not break redirects (falls back to Postgres).
+  - **Measured** (`AMD Ryzen 5 5625U`, 6 cores / 12 threads, `14 GiB` RAM, Linux `7.0.0-38-generic`, Docker `29.10.0`, 4 Uvicorn workers, Locust `--processes 4`, Zipf `s=1.2` over 2,000 warmed codes + 2% unknown):
+    - **Warm peak (`u=80`, 20s, 1-RTT Lua):** `2,330.99` `GET /{code}` rps (`2,378.96` agg), client p50 `30 ms`, p95 `44 ms`, p99 `69 ms`, `0.00%` failures — **meets ≥ 1,000 rps and p95 < 50 ms**.
+    - **10-min fixed-rate (`u=120`, `LOADTEST_PER_USER_RPS=10`, `718,047` reqs):** `1,172.56` `GET /{code}` rps (`1,196.55` agg), client `7 / 34 / 81 ms`, **server-side `Server-Timing` `4.8 / 26.0 / 61.0 ms`**, `0.00%` failures; `db_click_delta = 703,654` vs `703,652` `302`s. **p99 < 50 ms is NOT met** (even server-side).
+    - **30-min soak (`u=120`, `LOADTEST_PER_USER_RPS=10`, `2,127,687` reqs, warm `704k` stream):** `1,158.45` `GET /{code}` rps (`1,181.97` agg), client `14 / 97 / 140 ms`, **server-side `Server-Timing` `9.6 / 81.0 / 117.0 ms`**, `0.00%` failures. `MAXLEN ~ 1,000,000` held Redis flat at `143.5–145.2M`; `app` (`318.4 MiB`) and `worker` (`64.64 MiB`) showed no leak. Past `~1.55M` rows in unpartitioned `click_events`, the single worker lagged to `124,771` (`pending=500`), then drained in `32.09 s` (`db_click_delta = 2,085,352` vs `2,085,349` `302`s).
+    - **Saturation spike (`u=200`, 15s, unbounded):** `1,824.78` `GET /{code}` rps (`1,860.54` agg), client `97 / 150 / 180 ms` (`230 ms` agg), `0.00%` failures. `5,000 rps` requires horizontal scaling beyond this single dev laptop.
+- Killing Redis does not break redirects (falls back to Postgres; verified live: `5,439` reqs, `0.00%` failures). Stopping Postgres returns `503` + `Retry-After: 2` via DB-scoped `DatabaseUnavailableError` / SQLAlchemy handlers (verified live for JSON and HTML; resolver `gaierror`, Redis errors, and outbound HTTP errors do not `503`).
 - No secrets in git history; `.env` ignored.
 
 ## 8. Project milestones (summary)

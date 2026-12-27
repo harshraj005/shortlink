@@ -11,7 +11,15 @@ from fastapi.staticfiles import StaticFiles
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
 from sqlalchemy import text
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import (
+    DBAPIError,
+    InterfaceError,
+    OperationalError,
+    SQLAlchemyError,
+)
+from sqlalchemy.exc import (
+    TimeoutError as SQLAlchemyTimeoutError,
+)
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.responses import Response
 
@@ -19,8 +27,9 @@ from app.api.v1.auth import router as auth_v1_router
 from app.api.v1.urls import router as urls_v1_router
 from app.core.config import get_settings
 from app.core.exceptions import AppError, RateLimitError
+from app.core.logging import configure_logging
 from app.core.security_headers import SecurityHeadersAndCsrfMiddleware
-from app.db.session import create_engine_from_url, create_session_factory
+from app.db.session import DatabaseUnavailableError, create_engine_from_url, create_session_factory
 from app.redirect import router as redirect_router
 from app.web.routes import render_error_html
 from app.web.routes import router as web_router
@@ -40,12 +49,18 @@ def _wants_html(request: Request) -> bool:
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """Manage database engine, Redis client, and shared HTTP client lifecycle."""
     settings = get_settings()
-    engine = create_engine_from_url(settings.DATABASE_URL)
+    configure_logging(settings.LOG_LEVEL)
+    engine = create_engine_from_url(
+        settings.DATABASE_URL,
+        pool_size=settings.DB_POOL_SIZE,
+        max_overflow=settings.DB_MAX_OVERFLOW,
+    )
     redis_client = Redis.from_url(
         settings.REDIS_URL,
         decode_responses=True,
         socket_connect_timeout=0.5,
         socket_timeout=0.5,
+        max_connections=settings.REDIS_MAX_CONNECTIONS,
     )
     http_client = httpx.AsyncClient(timeout=2.0)
     app.state.db_engine = engine
@@ -99,6 +114,29 @@ async def http_exception_handler(request: Request, exc: StarletteHTTPException) 
     )
 
 
+@app.exception_handler(DatabaseUnavailableError)
+@app.exception_handler(OperationalError)
+@app.exception_handler(InterfaceError)
+@app.exception_handler(DBAPIError)
+@app.exception_handler(SQLAlchemyTimeoutError)
+async def db_unavailable_error_handler(request: Request, exc: Exception) -> Response:
+    """Return 503 + Retry-After when PostgreSQL is unreachable or restarting."""
+    logger.warning("Database unavailable: %s", type(exc).__name__)
+    retry_after = 2
+    if _wants_html(request):
+        return render_error_html(request, 503, get_settings(), retry_after=retry_after)
+    return JSONResponse(
+        status_code=503,
+        content={
+            "error": {
+                "code": "SERVICE_UNAVAILABLE",
+                "message": "Database temporarily unavailable. Please try again.",
+            }
+        },
+        headers={"Retry-After": str(retry_after)},
+    )
+
+
 @app.exception_handler(RequestValidationError)
 async def validation_error_handler(_request: Request, exc: RequestValidationError) -> JSONResponse:
     """Render structured error responses for Pydantic request validation failures."""
@@ -119,7 +157,7 @@ async def health_check(request: Request) -> JSONResponse:
     try:
         async with request.app.state.db_engine.connect() as conn:
             await conn.execute(text("SELECT 1"))
-    except (SQLAlchemyError, OSError, TimeoutError) as exc:
+    except (SQLAlchemyError, DatabaseUnavailableError, OSError, TimeoutError) as exc:
         logger.warning("Health check Postgres error: %s", type(exc).__name__)
         db_status = "error"
 
