@@ -6,7 +6,7 @@ from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings, get_settings
-from app.core.exceptions import UnauthorizedError
+from app.core.exceptions import UnauthorizedError, UnsupportedMediaTypeError
 from app.core.security import SESSION_COOKIE_NAME, decode_access_token
 from app.db.models import User
 from app.db.session import get_db
@@ -36,6 +36,13 @@ def get_analytics_publisher(
 ) -> AnalyticsPublisher:
     """Provide an AnalyticsPublisher backed by Redis and IP_HASH_SALT."""
     return AnalyticsPublisher(get_redis(request), settings.IP_HASH_SALT)
+
+
+def require_json_content_type(request: Request) -> None:
+    """Require Content-Type: application/json on JSON API write endpoints."""
+    content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+    if content_type != "application/json":
+        raise UnsupportedMediaTypeError()
 
 
 def _extract_token(request: Request) -> str | None:

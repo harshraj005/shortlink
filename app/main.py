@@ -1,15 +1,19 @@
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 import httpx
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from fastapi.staticfiles import StaticFiles
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
+from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.responses import Response
 
 from app.api.v1.auth import router as auth_v1_router
 from app.api.v1.urls import router as urls_v1_router
@@ -18,8 +22,18 @@ from app.core.exceptions import AppError, RateLimitError
 from app.core.security_headers import SecurityHeadersAndCsrfMiddleware
 from app.db.session import create_engine_from_url, create_session_factory
 from app.redirect import router as redirect_router
+from app.web.routes import render_error_html
+from app.web.routes import router as web_router
 
 logger = logging.getLogger(__name__)
+
+STATIC_DIR = Path(__file__).resolve().parent / "web" / "static"
+
+
+def _wants_html(request: Request) -> bool:
+    if request.url.path.startswith("/api/"):
+        return False
+    return "text/html" in request.headers.get("accept", "")
 
 
 @asynccontextmanager
@@ -48,11 +62,14 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
 app = FastAPI(title="ShortLink", version="0.1.0", lifespan=lifespan)
 app.add_middleware(SecurityHeadersAndCsrfMiddleware)
+app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 
 @app.exception_handler(RateLimitError)
-async def rate_limit_error_handler(_request: Request, exc: RateLimitError) -> JSONResponse:
+async def rate_limit_error_handler(request: Request, exc: RateLimitError) -> Response:
     """Render 429 rate-limit responses with Retry-After header."""
+    if _wants_html(request):
+        return render_error_html(request, 429, get_settings(), retry_after=exc.retry_after)
     return JSONResponse(
         status_code=exc.status_code,
         content={"error": {"code": exc.code, "message": exc.message}},
@@ -61,11 +78,24 @@ async def rate_limit_error_handler(_request: Request, exc: RateLimitError) -> JS
 
 
 @app.exception_handler(AppError)
-async def app_error_handler(_request: Request, exc: AppError) -> JSONResponse:
-    """Render structured error responses for domain exceptions."""
+async def app_error_handler(request: Request, exc: AppError) -> Response:
+    """Render structured error responses or friendly HTML pages for 404/410."""
+    if exc.status_code in (404, 410) and _wants_html(request):
+        return render_error_html(request, exc.status_code, get_settings())
     return JSONResponse(
         status_code=exc.status_code,
         content={"error": {"code": exc.code, "message": exc.message}},
+    )
+
+
+@app.exception_handler(StarletteHTTPException)
+async def http_exception_handler(request: Request, exc: StarletteHTTPException) -> Response:
+    """Render HTML 404 page for browser requests hitting unknown routes."""
+    if exc.status_code == 404 and _wants_html(request):
+        return render_error_html(request, 404, get_settings())
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={"error": {"code": "HTTP_ERROR", "message": str(exc.detail)}},
     )
 
 
@@ -109,6 +139,7 @@ async def health_check(request: Request) -> JSONResponse:
 
 app.include_router(auth_v1_router, prefix="/api/v1")
 app.include_router(urls_v1_router, prefix="/api/v1")
+app.include_router(web_router)
 
-# Register catch-all /{code} router LAST so it never shadows system or API routes.
+# Register catch-all /{code} router LAST so it never shadows system, API, or web routes.
 app.include_router(redirect_router)

@@ -348,7 +348,7 @@ async def test_security_headers_and_form_csrf_protection(
     assert missing_csrf.status_code == 403
     assert missing_csrf.json()["error"]["code"] == "CSRF_FAILED"
 
-    token = generate_csrf_token()
+    token = generate_csrf_token(get_settings().SECRET_KEY)
     mismatch_csrf = await async_client.post(
         "/api/v1/auth/logout",
         data={"csrf_token": "wrong-token"},

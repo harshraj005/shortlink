@@ -1,0 +1,58 @@
+<div id="links-table-container">
+  <div class="overflow-x-auto rounded-lg border border-slate-200 bg-white shadow-sm dark:border-slate-800 dark:bg-slate-900">
+    <table class="min-w-full divide-y divide-slate-200 text-left dark:divide-slate-800">
+      <thead class="bg-slate-50 text-xs font-semibold uppercase tracking-wider text-slate-600 dark:bg-slate-800/60 dark:text-slate-400">
+        <tr>
+          <th scope="col" class="px-4 py-3">Short</th>
+          <th scope="col" class="px-4 py-3">Original</th>
+          <th scope="col" class="px-4 py-3">Clicks</th>
+          <th scope="col" class="px-4 py-3">Status</th>
+          <th scope="col" class="px-4 py-3">Actions</th>
+        </tr>
+      </thead>
+      <tbody id="links-table-body" class="divide-y divide-slate-100 dark:divide-slate-800">
+        {% if links %}
+          {% for link in links %}
+            {% include "dashboard/_link_row.html" %}
+          {% endfor %}
+        {% else %}
+          <tr id="empty-links-row">
+            <td colspan="5" class="px-4 py-10 text-center text-sm text-slate-500 dark:text-slate-400">
+              You haven't created any links yet.
+            </td>
+          </tr>
+        {% endif %}
+      </tbody>
+    </table>
+  </div>
+
+  {% if pages > 1 %}
+  <div class="mt-4 flex flex-wrap items-center justify-between gap-2 text-sm text-slate-600 dark:text-slate-400">
+    <span>Page {{ page }}/{{ pages }} ({{ total }} total)</span>
+    <div class="flex items-center gap-2">
+      {% if page > 1 %}
+      <button
+        type="button"
+        hx-get="/dashboard/links?page={{ page - 1 }}&q={{ q | urlencode }}&status={{ status_filter }}"
+        hx-target="#links-table-container"
+        hx-swap="outerHTML"
+        class="rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+      >
+        ‹ Prev
+      </button>
+      {% endif %}
+      {% if page < pages %}
+      <button
+        type="button"
+        hx-get="/dashboard/links?page={{ page + 1 }}&q={{ q | urlencode }}&status={{ status_filter }}"
+        hx-target="#links-table-container"
+        hx-swap="outerHTML"
+        class="rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+      >
+        Next ›
+      </button>
+      {% endif %}
+    </div>
+  </div>
+  {% endif %}
+</div>

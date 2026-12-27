@@ -96,3 +96,14 @@ class ForbiddenError(AppError):
         message: str = "CSRF validation failed.",
     ) -> None:
         super().__init__(status_code=403, code=code, message=message)
+
+
+class UnsupportedMediaTypeError(AppError):
+    """Raised when a JSON API endpoint receives a non-JSON Content-Type."""
+
+    def __init__(
+        self,
+        code: str = "UNSUPPORTED_MEDIA_TYPE",
+        message: str = "Content-Type must be application/json.",
+    ) -> None:
+        super().__init__(status_code=415, code=code, message=message)
