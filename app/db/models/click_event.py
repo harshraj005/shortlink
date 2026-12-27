@@ -11,15 +11,19 @@ if TYPE_CHECKING:
 
 
 class ClickEvent(Base):
-    """Individual redirect click event for link analytics."""
+    """Individual redirect click event for link analytics (monthly RANGE partitioned)."""
 
     __tablename__ = "click_events"
-    __table_args__ = (Index("idx_clicks_url_time", "url_id", text("clicked_at DESC")),)
+    __table_args__ = (
+        Index("idx_clicks_url_time", "url_id", text("clicked_at DESC")),
+        {"postgresql_partition_by": "RANGE (clicked_at)"},
+    )
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
     url_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("urls.id"), nullable=False)
     clicked_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
+        primary_key=True,
         nullable=False,
         server_default=func.now(),
     )
