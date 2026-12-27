@@ -12,3 +12,4 @@ services:
   app:
     environment:
       REDIRECT_RATE_LIMIT_PER_MIN: "1000000"
+      ENABLE_SERVER_TIMING: "true"

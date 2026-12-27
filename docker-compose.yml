@@ -1,13 +1,35 @@
 # Infrastructure and application services for ShortLink.
 # Pool sizing invariant (Postgres default max_connections=100):
 #   UVICORN_WORKERS * (DB_POOL_SIZE + DB_MAX_OVERFLOW)
-#     + (WORKER_DB_POOL_SIZE + WORKER_DB_MAX_OVERFLOW) < 100
-#   Default: 4 * (8 + 8) + (4 + 4) = 72 < 100 (28 connections headroom).
+#     + WORKER_REPLICAS * (WORKER_DB_POOL_SIZE + WORKER_DB_MAX_OVERFLOW) < 100
+#   Default (2 worker replicas): 4 * (8 + 8) + 2 * (4 + 4) = 80 < 100 (20 headroom).
+#   partition-manager uses at most +2 transient connections once daily and disposes immediately.
 # Redis default maxclients=10000:
-#   4 * 100 + 20 = 420 << 10000.
+#   4 * 100 + 2 * 20 = 440 << 10000.
 services:
   postgres:
     image: postgres:16-alpine
+    # Tuned for 14 GiB dev/benchmark host; synchronous_commit stays ON for crash durability.
+    command:
+      - "postgres"
+      - "-c"
+      - "shared_buffers=512MB"
+      - "-c"
+      - "effective_cache_size=2GB"
+      - "-c"
+      - "work_mem=8MB"
+      - "-c"
+      - "maintenance_work_mem=128MB"
+      - "-c"
+      - "wal_buffers=16MB"
+      - "-c"
+      - "min_wal_size=256MB"
+      - "-c"
+      - "max_wal_size=2GB"
+      - "-c"
+      - "checkpoint_completion_target=0.9"
+      - "-c"
+      - "random_page_cost=1.1"
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-shortlink}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
@@ -63,12 +85,31 @@ services:
     environment:
       DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-shortlink}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-shortlink}
       REDIS_URL: redis://redis:6379/0
+      WORKER_BATCH_SIZE: ${WORKER_BATCH_SIZE:-2500}
+    deploy:
+      replicas: 2
     healthcheck:
       disable: true
     depends_on:
       postgres:
         condition: service_healthy
       redis:
+        condition: service_healthy
+
+  partition-manager:
+    build:
+      context: .
+      target: runtime
+    command: ["python", "-m", "app.worker.manage_partitions", "--interval-seconds", "86400"]
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-shortlink}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-shortlink}
+    healthcheck:
+      disable: true
+    restart: unless-stopped
+    depends_on:
+      postgres:
         condition: service_healthy
 
 volumes:
