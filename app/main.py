@@ -1,10 +1,8 @@
 import logging
-import socket
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-import asyncpg
 import httpx
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
@@ -14,6 +12,7 @@ from redis.asyncio import Redis
 from redis.exceptions import RedisError
 from sqlalchemy import text
 from sqlalchemy.exc import (
+    DBAPIError,
     InterfaceError,
     OperationalError,
     SQLAlchemyError,
@@ -30,7 +29,7 @@ from app.core.config import get_settings
 from app.core.exceptions import AppError, RateLimitError
 from app.core.logging import configure_logging
 from app.core.security_headers import SecurityHeadersAndCsrfMiddleware
-from app.db.session import create_engine_from_url, create_session_factory
+from app.db.session import DatabaseUnavailableError, create_engine_from_url, create_session_factory
 from app.redirect import router as redirect_router
 from app.web.routes import render_error_html
 from app.web.routes import router as web_router
@@ -115,15 +114,11 @@ async def http_exception_handler(request: Request, exc: StarletteHTTPException) 
     )
 
 
+@app.exception_handler(DatabaseUnavailableError)
 @app.exception_handler(OperationalError)
 @app.exception_handler(InterfaceError)
+@app.exception_handler(DBAPIError)
 @app.exception_handler(SQLAlchemyTimeoutError)
-@app.exception_handler(asyncpg.PostgresConnectionError)
-@app.exception_handler(asyncpg.CannotConnectNowError)
-@app.exception_handler(ConnectionRefusedError)
-@app.exception_handler(ConnectionResetError)
-@app.exception_handler(BrokenPipeError)
-@app.exception_handler(socket.gaierror)
 async def db_unavailable_error_handler(request: Request, exc: Exception) -> Response:
     """Return 503 + Retry-After when PostgreSQL is unreachable or restarting."""
     logger.warning("Database unavailable: %s", type(exc).__name__)
@@ -162,7 +157,7 @@ async def health_check(request: Request) -> JSONResponse:
     try:
         async with request.app.state.db_engine.connect() as conn:
             await conn.execute(text("SELECT 1"))
-    except (SQLAlchemyError, OSError, TimeoutError) as exc:
+    except (SQLAlchemyError, DatabaseUnavailableError, OSError, TimeoutError) as exc:
         logger.warning("Health check Postgres error: %s", type(exc).__name__)
         db_status = "error"
 

@@ -16,7 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.core.config import get_settings
 from app.core.logging import configure_logging
 from app.db.models import ClickEvent, Url
-from app.db.session import create_engine_from_url, create_session_factory
+from app.db.session import DatabaseUnavailableError, create_engine_from_url, create_session_factory
 from app.services.analytics import CLICKS_STREAM_KEY
 
 logger = logging.getLogger(__name__)
@@ -233,7 +233,13 @@ class AnalyticsWorker:
                     last_claim_check = time.monotonic()
 
                 await self._read_group(stream_id=">", block_ms=self._block_ms)
-            except (RedisError, SQLAlchemyError, OSError, TimeoutError) as exc:
+            except (
+                RedisError,
+                SQLAlchemyError,
+                DatabaseUnavailableError,
+                OSError,
+                TimeoutError,
+            ) as exc:
                 logger.warning("Analytics worker error: %s", type(exc).__name__)
                 await asyncio.sleep(1.0)
 
