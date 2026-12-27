@@ -104,6 +104,8 @@ async def _extract_submitted_csrf_token(request: Request, content_type: str) -> 
 
 async def require_csrf(request: Request) -> None:
     """Enforce signed double-submit CSRF validation on web UI unsafe requests."""
+    if getattr(request.state, "csrf_verified", False):
+        return
     content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
     cookie_token = request.cookies.get(CSRF_COOKIE_NAME)
     submitted_token = await _extract_submitted_csrf_token(request, content_type)
@@ -111,6 +113,7 @@ async def require_csrf(request: Request) -> None:
     binding = csrf_binding_for_request(request)
     if not verify_csrf_token(cookie_token, submitted_token, secret_key, binding):
         raise ForbiddenError()
+    request.state.csrf_verified = True
 
 
 class SecurityHeadersAndCsrfMiddleware(BaseHTTPMiddleware):
@@ -138,6 +141,7 @@ class SecurityHeadersAndCsrfMiddleware(BaseHTTPMiddleware):
                             }
                         },
                     )
+                request.state.csrf_verified = True
 
         response = await call_next(request)
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
