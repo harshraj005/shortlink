@@ -20,12 +20,15 @@ logger = logging.getLogger(__name__)
 
 CREATE_LIMIT = 30
 CREATE_WINDOW_SECONDS = 3600
+CREATE_RATE_LIMIT_FAIL_OPEN = True
 
 LOGIN_LIMIT = 5
 LOGIN_WINDOW_SECONDS = 60
+LOGIN_RATE_LIMIT_FAIL_OPEN = True
 
 REDIRECT_LIMIT = 300
 REDIRECT_WINDOW_SECONDS = 60
+REDIRECT_RATE_LIMIT_FAIL_OPEN = True
 
 _INCR_WITH_EXPIRE_LUA = """
 local current = redis.call("INCR", KEYS[1])
@@ -92,16 +95,25 @@ async def check_rate_limit(
     identifier: str,
     limit: int,
     window_seconds: int,
+    *,
+    fail_open: bool = True,
 ) -> None:
-    """Enforce a Redis fixed-window limit; fail open if Redis is unavailable."""
+    """Enforce a Redis fixed-window limit; behavior on Redis outage is controlled by fail_open."""
     now = int(time.time())
     window_id = now // window_seconds
     key = f"rl:{scope}:{identifier}:{window_id}"
     try:
         count = int(await redis_client.eval(_INCR_WITH_EXPIRE_LUA, 1, key, str(window_seconds)))
     except (RedisError, OSError, TimeoutError, ValueError) as exc:
-        logger.warning("Redis rate limiter unavailable (%s): %s", scope, type(exc).__name__)
-        return
+        logger.warning(
+            "Redis rate limiter unavailable (scope=%s, fail_open=%s): %s",
+            scope,
+            fail_open,
+            type(exc).__name__,
+        )
+        if fail_open:
+            return
+        raise
 
     if count > limit:
         retry_after = max(1, window_seconds - (now % window_seconds))
@@ -113,6 +125,8 @@ def rate_limit_dependency(
     limit: int,
     window_seconds: int,
     key_fn: Callable[[Request, Settings], Awaitable[str | None]],
+    *,
+    fail_open: bool = True,
 ) -> Callable[..., Awaitable[None]]:
     """Build a reusable FastAPI dependency for Redis-backed rate limiting."""
 
@@ -130,6 +144,7 @@ def rate_limit_dependency(
             identifier=identifier,
             limit=limit,
             window_seconds=window_seconds,
+            fail_open=fail_open,
         )
 
     return _dependency
@@ -144,7 +159,7 @@ async def limit_redirect(
     redis_client: Annotated[Redis, Depends(get_redis)],
     settings: Annotated[Settings, Depends(get_settings)],
 ) -> None:
-    """Enforce configurable per-IP redirect rate limit (default 300/min/IP)."""
+    """Enforce configurable per-IP redirect rate limit (default 300/min/IP, fails open)."""
     identifier = await _redirect_key(request, settings)
     if not identifier:
         return
@@ -154,6 +169,7 @@ async def limit_redirect(
         identifier=identifier,
         limit=settings.REDIRECT_RATE_LIMIT_PER_MIN,
         window_seconds=REDIRECT_WINDOW_SECONDS,
+        fail_open=REDIRECT_RATE_LIMIT_FAIL_OPEN,
     )
 
 
@@ -178,6 +194,7 @@ limit_login = rate_limit_dependency(
     limit=LOGIN_LIMIT,
     window_seconds=LOGIN_WINDOW_SECONDS,
     key_fn=_login_key,
+    fail_open=LOGIN_RATE_LIMIT_FAIL_OPEN,
 )
 
 
@@ -185,11 +202,12 @@ async def limit_create_url(
     redis_client: Annotated[Redis, Depends(get_redis)],
     current_user: Annotated[User, Depends(get_current_user)],
 ) -> None:
-    """Enforce 30 link creations per hour per authenticated user."""
+    """Enforce 30 link creations per hour per user (explicitly fails open on Redis outage)."""
     await check_rate_limit(
         redis_client=redis_client,
         scope="create",
         identifier=str(current_user.id),
         limit=CREATE_LIMIT,
         window_seconds=CREATE_WINDOW_SECONDS,
+        fail_open=CREATE_RATE_LIMIT_FAIL_OPEN,
     )
