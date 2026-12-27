@@ -158,7 +158,8 @@ Error shape: `{"error": {"code": "ALIAS_TAKEN", "message": "..."}}`. Status code
 - **Rate limits (Redis):** create 30/hour/user; login 5/min/IP+email; redirects 300/min/IP (generous); global per-IP cap at the proxy.
 - **Auth:** argon2 hashing, httpOnly + Secure + SameSite=Lax cookie, CSRF token on UI forms, constant-time login failure messages.
 - **Privacy:** store only a salted hash of the visitor IP.
-- **Headers:** `X-Content-Type-Options`, `Referrer-Policy`, CSP on UI pages.
+- **Headers:** `X-Content-Type-Options`, `Referrer-Policy`, `X-Frame-Options`, strict `Content-Security-Policy` on API responses (`default-src 'self'; frame-ancestors 'none'`) and UI pages (no `'unsafe-inline'` in `script-src`, pinned `htmx` with SRI).
+- **Web UI CDN limitation (known production trade-off):** The MVP uses the Tailwind Play CDN for styling (`style-src 'self' 'unsafe-inline'`) and `unpkg.com` for pinned `htmx`. Before production launch, vendor `htmx` under `app/web/static/` and precompile Tailwind into a static CSS bundle so external CDNs and `'unsafe-inline'` styles can be removed from CSP.
 - **Secrets:** env vars only; `.env` git-ignored.
 - **Authorization:** every mutating endpoint checks `url.user_id == current_user.id`.
 

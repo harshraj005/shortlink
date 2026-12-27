@@ -1,0 +1,31 @@
+{% if created_url %}
+<div role="status" aria-live="polite" class="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-md border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-800 dark:border-emerald-900/60 dark:bg-emerald-950/50 dark:text-emerald-200">
+  <div class="min-w-0 break-all">
+    <span class="font-semibold">Created:</span>
+    <a href="/{{ created_url.code }}" target="_blank" rel="noopener noreferrer" class="underline">
+      {{ base_url }}/{{ created_url.code }}
+    </a>
+  </div>
+  <button
+    type="button"
+    data-copy-url="{{ base_url }}/{{ created_url.code }}"
+    class="rounded border border-emerald-400 bg-white px-3 py-1 text-xs font-medium text-emerald-800 hover:bg-emerald-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500 dark:border-emerald-700 dark:bg-emerald-900 dark:text-emerald-100"
+  >
+    Copy
+  </button>
+</div>
+{% elif create_error %}
+<div role="alert" aria-live="polite" class="mt-4 rounded-md border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700 dark:border-red-900/60 dark:bg-red-950/50 dark:text-red-300">
+  {{ create_error }}
+</div>
+{% endif %}
+
+{% if oob_link %}
+<table class="hidden" aria-hidden="true">
+  <tbody id="links-table-body" hx-swap-oob="afterbegin">
+    {% set link = oob_link %}
+    {% include "dashboard/_link_row.html" %}
+  </tbody>
+</table>
+<div id="empty-links-row" hx-swap-oob="delete"></div>
+{% endif %}

@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en" class="h-full">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="htmx-config" content='{"allowEval":false,"includeIndicatorStyles":false,"responseHandling":[{"code":"204","swap":false},{"code":"[23]..","swap":true},{"code":"40[49]","swap":true,"error":false},{"code":"42[29]","swap":true,"error":false},{"code":"[45]..","swap":false,"error":true}]}'>
+  <title>{% block title %}ShortLink{% endblock %}</title>
+  <link rel="stylesheet" href="/static/app.css">
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script
+    src="https://unpkg.com/htmx.org@2.0.4/dist/htmx.min.js"
+    integrity="sha384-HGfztofotfshcF7+8n44JQL2oJmowVChPTg48S+jvZoztPfvwD79OC/LTtG6dMp+"
+    crossorigin="anonymous"
+    defer
+  ></script>
+  <script src="/static/app.js" defer></script>
+</head>
+<body
+  class="min-h-full bg-slate-50 text-slate-900 antialiased dark:bg-slate-950 dark:text-slate-100"
+  {% if csrf_token %}hx-headers='{"X-CSRF-Token": "{{ csrf_token }}"}'{% endif %}
+>
+  <header class="border-b border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
+    <nav class="mx-auto flex max-w-5xl flex-wrap items-center justify-between gap-3 px-4 py-3 sm:px-6" aria-label="Main navigation">
+      <div class="flex items-center gap-4">
+        <a
+          href="/"
+          class="text-lg font-bold tracking-tight text-indigo-600 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 rounded dark:text-indigo-400"
+        >
+          ShortLink
+        </a>
+        {% if current_user %}
+        <a
+          href="/dashboard"
+          class="text-sm font-medium text-slate-700 hover:text-indigo-600 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 rounded dark:text-slate-300 dark:hover:text-indigo-400"
+        >
+          Dashboard
+        </a>
+        {% endif %}
+      </div>
+
+      <div class="flex flex-wrap items-center gap-2 sm:gap-3">
+        {% if current_user %}
+        <span class="max-w-[180px] truncate text-xs text-slate-600 sm:max-w-none sm:text-sm dark:text-slate-400">
+          {{ current_user.email }}
+        </span>
+        <form method="post" action="/logout" class="inline">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <button
+            type="submit"
+            class="rounded-md border border-slate-300 bg-white px-3 py-1.5 text-sm font-medium text-slate-700 hover:bg-slate-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+          >
+            Log out
+          </button>
+        </form>
+        {% else %}
+        <a
+          href="/login"
+          class="rounded-md px-3 py-1.5 text-sm font-medium text-slate-700 hover:bg-slate-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 dark:text-slate-200 dark:hover:bg-slate-800"
+        >
+          Log in
+        </a>
+        <a
+          href="/register"
+          class="rounded-md bg-indigo-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-indigo-700 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 focus-visible:ring-offset-2 dark:bg-indigo-500 dark:hover:bg-indigo-600"
+        >
+          Sign up
+        </a>
+        {% endif %}
+      </div>
+    </nav>
+  </header>
+
+  <main class="mx-auto w-full max-w-5xl px-4 py-8 sm:px-6">
+    {% block content %}{% endblock %}
+  </main>
+</body>
+</html>

@@ -1,0 +1,66 @@
+{% set is_expired = link.status == "active" and link.expires_at is not none and link.expires_at <= now %}
+<tr id="link-row-{{ link.code }}" class="border-b border-slate-100 last:border-b-0 dark:border-slate-800">
+  <td class="whitespace-nowrap px-4 py-3 text-sm font-medium">
+    <a
+      href="/{{ link.code }}"
+      target="_blank"
+      rel="noopener noreferrer"
+      class="text-indigo-600 hover:underline focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 rounded dark:text-indigo-400"
+    >
+      /{{ link.code }}
+    </a>
+  </td>
+  <td class="max-w-[220px] truncate px-4 py-3 text-sm text-slate-600 sm:max-w-xs dark:text-slate-300" title="{{ link.long_url }}">
+    {{ link.long_url }}
+  </td>
+  <td class="whitespace-nowrap px-4 py-3 text-sm tabular-nums text-slate-700 dark:text-slate-300">
+    {{ "{:,}".format(link.click_count) }}
+  </td>
+  <td class="whitespace-nowrap px-4 py-3 text-sm">
+    {% if link.status == "disabled" %}
+    <span class="inline-flex rounded-full bg-slate-200 px-2.5 py-0.5 text-xs font-medium text-slate-700 dark:bg-slate-700 dark:text-slate-200">Disabled</span>
+    {% elif is_expired %}
+    <span class="inline-flex rounded-full bg-amber-100 px-2.5 py-0.5 text-xs font-medium text-amber-800 dark:bg-amber-900/50 dark:text-amber-300">Expired</span>
+    {% else %}
+    <span class="inline-flex rounded-full bg-emerald-100 px-2.5 py-0.5 text-xs font-medium text-emerald-800 dark:bg-emerald-900/50 dark:text-emerald-300">Active</span>
+    {% endif %}
+  </td>
+  <td class="whitespace-nowrap px-4 py-3 text-sm">
+    <div class="flex flex-wrap items-center gap-2">
+      <button
+        type="button"
+        data-copy-url="{{ base_url }}/{{ link.code }}"
+        class="rounded border border-slate-300 px-2 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+      >
+        Copy
+      </button>
+      <a
+        href="/dashboard/links/{{ link.code }}"
+        class="rounded border border-slate-300 px-2 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+      >
+        Stats
+      </a>
+      <button
+        type="button"
+        hx-post="/dashboard/links/{{ link.code }}/toggle"
+        hx-target="#link-row-{{ link.code }}"
+        hx-swap="outerHTML"
+        hx-disabled-elt="this"
+        class="rounded border border-slate-300 px-2 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+      >
+        {% if link.status == "disabled" %}Enable{% else %}Disable{% endif %}
+      </button>
+      <button
+        type="button"
+        hx-delete="/dashboard/links/{{ link.code }}"
+        hx-confirm="Delete /{{ link.code }}? This code cannot be reused."
+        hx-target="#link-row-{{ link.code }}"
+        hx-swap="outerHTML"
+        hx-disabled-elt="this"
+        class="rounded border border-red-300 px-2 py-1 text-xs font-medium text-red-700 hover:bg-red-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-red-500 dark:border-red-800 dark:text-red-300 dark:hover:bg-red-950/60"
+      >
+        Del
+      </button>
+    </div>
+  </td>
+</tr>

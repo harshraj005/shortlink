@@ -1,0 +1,16 @@
+{% extends "base.html" %}
+
+{% block title %}Too Many Requests (429) — ShortLink{% endblock %}
+
+{% block content %}
+<section class="mx-auto max-w-md py-16 text-center">
+  <p class="text-sm font-semibold uppercase tracking-wide text-red-600 dark:text-red-400">429</p>
+  <h1 class="mt-2 text-2xl font-bold text-slate-900 dark:text-white">Too many requests. Try again in a minute.</h1>
+  <a
+    href="/"
+    class="mt-6 inline-block rounded-md bg-indigo-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 dark:bg-indigo-500 dark:hover:bg-indigo-600"
+  >
+    Go home
+  </a>
+</section>
+{% endblock %}

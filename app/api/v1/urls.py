@@ -5,7 +5,7 @@ import httpx
 from fastapi import APIRouter, Depends, Query, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import get_cache, get_current_user, get_http_client
+from app.api.deps import get_cache, get_current_user, get_http_client, require_json_content_type
 from app.core.config import Settings, get_settings
 from app.core.exceptions import AppError
 from app.core.rate_limit import limit_create_url
@@ -50,7 +50,7 @@ def _to_detail_response(url: Url, settings: Settings) -> UrlDetailResponse:
     "",
     response_model=UrlCreateResponse,
     status_code=status.HTTP_201_CREATED,
-    dependencies=[Depends(limit_create_url)],
+    dependencies=[Depends(require_json_content_type), Depends(limit_create_url)],
 )
 async def create_short_url(
     payload: UrlCreateRequest,
@@ -122,7 +122,11 @@ async def get_short_url(
     return _to_detail_response(url, settings)
 
 
-@router.patch("/{code}", response_model=UrlDetailResponse)
+@router.patch(
+    "/{code}",
+    response_model=UrlDetailResponse,
+    dependencies=[Depends(require_json_content_type)],
+)
 async def update_short_url(
     code: str,
     payload: UrlUpdateRequest,
