@@ -103,22 +103,38 @@ CREATE TABLE urls (
   last_accessed_at TIMESTAMPTZ,
   created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
   updated_at       TIMESTAMPTZ NOT NULL DEFAULT now()
-);
+) WITH (fillfactor = 80);  -- newly written heap pages reserve space for HOT updates on click_count / last_accessed_at
 CREATE INDEX idx_urls_user_created ON urls (user_id, created_at DESC);
 CREATE INDEX idx_urls_expires ON urls (expires_at) WHERE expires_at IS NOT NULL;
 
 CREATE TABLE click_events (
-  id          BIGSERIAL PRIMARY KEY,
+  id          BIGSERIAL NOT NULL,
   url_id      BIGINT NOT NULL REFERENCES urls(id),
   clicked_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
   referrer    TEXT,
   user_agent  TEXT,
-  ip_hash     TEXT            -- salted hash, never raw IP
-);
+  ip_hash     TEXT,           -- salted hash, never raw IP
+  PRIMARY KEY (id, clicked_at)
+) PARTITION BY RANGE (clicked_at);
 CREATE INDEX idx_clicks_url_time ON click_events (url_id, clicked_at DESC);
+CREATE TABLE click_events_default PARTITION OF click_events DEFAULT;
+-- Monthly UTC partitions click_events_YYYY_MM managed by python -m app.worker.manage_partitions
+
+CREATE TABLE click_daily_rollups (
+  url_id      BIGINT NOT NULL REFERENCES urls(id),
+  day         DATE NOT NULL,
+  click_count BIGINT NOT NULL DEFAULT 0,
+  PRIMARY KEY (url_id, day)
+);
+CREATE INDEX idx_click_daily_rollups_day ON click_daily_rollups (day);
 ```
 
-**Scaling notes:** partition `click_events` by month, drop or roll up old partitions into a daily aggregate table, and add read replicas for dashboard queries. If `urls` outgrows one node, shard by hash of `code`.
+**Partitioning, retention & FK benchmark notes:**
+- `click_events` is range-partitioned by UTC month (`click_events_YYYY_MM`) with `click_events_default` as a safety net. `python -m app.worker.manage_partitions` creates the next 3 months ahead, warns at `WARNING` if `click_events_default` is non-empty, moves any overlapping rows out of `default` into the new partition inside a single transaction, idempotently upserts `click_daily_rollups` (`ON CONFLICT (url_id, day) DO UPDATE SET click_count = EXCLUDED.click_count`) for UTC days strictly older than 2 days, and drops expired partitions (`CLICK_EVENT_RETENTION_DAYS`, default `90`) **only after verifying** rollup totals match raw counts.
+- **Measured `click_events` FK overhead** (`100,000` partitioned `unnest` inserts, batch `2,500`, `synchronous_commit=on`): **`30.9k events/s` (`30,862.6`) with FK** vs **`97k events/s` (`97,253.0`) without FK** (`+215.1%` / `3.15×`). **Decision:** keep the `click_events.url_id → urls(id)` FK for DB-level referential integrity; revisit dropping it only if a future benchmark at **`5k+` events/s** shows it as the bottleneck.
+- **`fillfactor = 80` caveat:** setting `fillfactor = 80` on `urls` only affects **newly written heap pages**. Existing pages are not rewritten automatically and only gain free space over time or after a rewrite (`pg_repack` / `VACUUM FULL`).
+- **PostgreSQL tuning & durability:** Compose sets `shared_buffers=512MB`, `effective_cache_size=2GB`, `work_mem=8MB`, `maintenance_work_mem=128MB`, `wal_buffers=16MB`, `min_wal_size=256MB`, `max_wal_size=2GB`, `checkpoint_completion_target=0.9`, and `random_page_cost=1.1`. `synchronous_commit` remains **`on`** (no committed-transaction loss on crash; setting it `off` improves commit latency at the risk of losing the last few hundred ms of committed writes on an unclean shutdown).
+- **Further scaling:** add read replicas for dashboard queries, and shard `urls` by hash of `code` if it outgrows one node.
 
 ## 6. Redis key design
 
@@ -131,10 +147,9 @@ CREATE INDEX idx_clicks_url_time ON click_events (url_id, clicked_at DESC);
 
 Eviction policy: `volatile-lru` with `--maxmemory 512mb` (Compose default). Every non-stream key written by the app (`url:{code}`, `miss:{code}`, `rl:*`) sets a positive TTL so it is eligible for LRU eviction; `clicks` has no TTL so Redis will not evict unprocessed click events under memory pressure.
 
-**Stream buffer sizing:** Measured payload overhead is `~148 bytes/event`, so `MAXLEN ~ 1,000,000` requires `~141 MiB`:
-- At `1,200 rps` (avg target): **~13.9 min** buffer.
-- At `2,331 rps` (measured warm peak on dev laptop): **~7.1 min** buffer.
-- At `5,000 rps` (peak design target): **~3.3 min** buffer.
+**Stream buffer sizing & trimming drop point:** Measured payload overhead is `~148 bytes/event`, so `MAXLEN ~ 1,000,000` requires `~141 MiB` (verified live over 30-min and 60-min soaks: `stream_xlen` plateaus at `1,000,000–1,000,027`, Redis memory plateaus flat at `143.5–145.2M`). Unprocessed events begin being trimmed once **`lag >= CLICKS_STREAM_MAXLEN` (~1,000,000)**:
+- If all workers are **stopped**: `~13.9 min` at `1,200 rps`, `~7.1 min` at `2,331 rps`, `~3.3 min` at `5,000 rps`.
+- If workers are merely **behind** (net deficit `D` events/s): `~1,000,000 / D` seconds (e.g., at a `200 events/s` deficit, `~83 min`).
 
 In production, isolate `clicks` on a dedicated Redis instance configured with `noeviction` so cache growth and analytics durability never contend for the same memory ceiling.
 
@@ -165,10 +180,11 @@ Error shape: `{"error": {"code": "ALIAS_TAKEN", "message": "..."}}`. Status code
 
 - **URL validation:** only `http`/`https`, max 2048 chars, no credentials in URL, reject `localhost`, `*.local`, `*.internal`, private/link-local/loopback IPs (both literal and after async create-time DNS resolution), and the app's own domain (prevents redirect loops). DNS resolution errors/timeouts fail open so transient DNS glitches do not block valid links; create-time DNS checks do not prevent later DNS rebinding (mitigated because redirects return `302` to the visitor rather than fetching server-side).
 - **Malicious links:** domain blocklist (`app/core/blocklist.txt`), optional Google Safe Browsing Lookup API check on create (key in `.env`, 2 s timeout, fails open on timeout/5xx). Future work: migrate to the Safe Browsing Update API (local hash-prefix database) to eliminate per-create external API dependency.
-- **Rate limits (Redis) and outage behavior:** create 30/hour/user; login 5/min/IP+email; redirects 300/min/IP (generous); global per-IP cap at the proxy. All rate limits depend on Redis; **while Redis is unavailable, rate limiting is unavailable and explicitly fails open** (logging a `WARNING` with `scope`, `fail_open=True`, and exception type only — never IPs, emails, or URLs):
-  - **Redirects (`GET /{code}`):** fail open so visitors keep resolving short links from Postgres.
-  - **Create (`POST /api/v1/urls`) and Login (`POST /api/v1/auth/login`):** explicitly fail open (`CREATE_RATE_LIMIT_FAIL_OPEN = True`, `LOGIN_RATE_LIMIT_FAIL_OPEN = True`) to prioritize availability during transient Redis outages.
-  - **Production mitigation:** Because Redis outages temporarily disable login brute-force throttling and link-creation quotas, configure a coarse per-IP rate limit at the reverse proxy/edge (e.g., Nginx or CDN) in production.
+- **Rate limits (Redis) and outage behavior:** create 30/hour/user; login 5/min/IP+email; redirects 300/min/IP (generous); global per-IP cap at the proxy. All rate limits depend on Redis:
+  - **Login (`POST /api/v1/auth/login` and web `POST /login`):** explicitly **fails closed** (`LOGIN_RATE_LIMIT_FAIL_OPEN = False`), returning **`503 Service Unavailable`** with `Retry-After: 5` when Redis is down so brute-force protection is never bypassed during an outage.
+  - **Redirects (`GET /{code}`):** explicitly **fail open** (`REDIRECT_RATE_LIMIT_FAIL_OPEN = True`) so visitors keep resolving short links from Postgres.
+  - **Create (`POST /api/v1/urls` and web create):** explicitly **fail open** (`CREATE_RATE_LIMIT_FAIL_OPEN = True`), logging a `WARNING` with `scope=create, fail_open=True` and exception type only (never IPs, emails, or URLs).
+  - **Production mitigation:** Because Redis outages temporarily disable create quotas and redirect caps, configure a coarse per-IP rate limit at the reverse proxy/edge (e.g., Nginx or CDN) in production.
 - **Auth:** argon2 hashing, httpOnly + Secure + SameSite=Lax cookie, CSRF token on UI forms, constant-time login failure messages.
 - **Privacy:** store only a salted hash of the visitor IP.
 - **Headers:** `X-Content-Type-Options`, `Referrer-Policy`, `X-Frame-Options`, strict `Content-Security-Policy` on API responses (`default-src 'self'; frame-ancestors 'none'`) and UI pages (no `'unsafe-inline'` in `script-src`, pinned `htmx` with SRI).
@@ -183,7 +199,10 @@ Error shape: `{"error": {"code": "ALIAS_TAKEN", "message": "..."}}`. Status code
 - Redis `volatile-lru` (`512mb`) ensures cache and rate-limit keys (all with TTLs) absorb memory pressure while the TTL-free `clicks` stream is protected from LRU eviction.
 - PostgreSQL unavailability — scoped strictly to SQLAlchemy `OperationalError`/`InterfaceError`/`DBAPIError`/pool `TimeoutError` and `DatabaseUnavailableError` raised when opening an `asyncpg` connection in `app/db/session.py` — returns `503 Service Unavailable` with `Retry-After: 2` (JSON for API/default, HTML `errors/503.html` for browsers) instead of `500`. Resolver `socket.gaierror`, Redis errors, and outbound HTTP errors are never caught by this handler.
 - Postgres: backups + PITR, then a streaming replica for failover and read scaling.
-- Consumer groups (with `XAUTOCLAIM` recovery for dead consumers) and commit-then-`XACK` ordering provide at-least-once analytics delivery across worker restarts; a crash between Postgres `COMMIT` and Redis `XACK` may replay that batch and slightly overcount `click_count`.
+- Analytics workers run as **2 replicas** in the `analytics_workers` consumer group (`WORKER_BATCH_SIZE=2500`), inserting via a single `unnest` multi-row `INSERT ... JOIN urls ... RETURNING`, locking `urls` rows strictly in ascending `url_id` order (`FOR NO KEY UPDATE` to avoid conflicting with FK `KEY SHARE` checks and prevent deadlocks), and applying a single bulk `UPDATE urls ... FROM unnest(...)`.
+- `XAUTOCLAIM` recovery uses `WORKER_CLAIM_MIN_IDLE_MS=60000` (60 s) so a live worker's active 2,500–5,000-row batch is not stolen during brief DB stalls, while dead consumers are reclaimed on startup and every `WORKER_CLAIM_INTERVAL_SECONDS=30.0`. Commit-then-`XACK` ordering provides at-least-once delivery; a crash between Postgres `COMMIT` and Redis `XACK` may replay that batch and slightly overcount `click_count`.
+- Lag/pending monitoring: workers log `WARNING` on `lag > STREAM_LAG_WARN_THRESHOLD` (`5000`) or `pending > STREAM_PENDING_WARN_THRESHOLD` (`5000`) — **not** on `xlen`, because `MAXLEN ~ 1,000,000` intentionally retains ~1M already-acked entries — and log a dedicated trimming-risk `WARNING` when `lag > 50%` of `CLICKS_STREAM_MAXLEN` (`500,000`). Internal-only `GET /health/details` checks `X-Health-Token` against `HEALTH_DETAILS_TOKEN` using `secrets.compare_digest` (returns `404` when unset or mismatched, never logs the token) and exposes `{xlen, maxlen, pending, lag, lag_ratio, consumers, trim_risk, warn}`. Public `GET /health` omits internal stream metrics.
+- `Server-Timing` on `GET` `302`/`404`/`410` is gated behind `ENABLE_SERVER_TIMING` (default `false` everywhere / off in production; enabled only in `docker-compose.loadtest.yml`).
 - Cache invalidation on every mutation to keep "short URL → correct URL" invariant.
 
 ## 10. Scaling roadmap (beyond MVP)
