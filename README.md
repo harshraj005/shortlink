@@ -96,8 +96,8 @@ docker run --rm --network shortlink_default --env-file .env \
   '
 ```
 
-- Automated tests isolate Postgres in `shortlink_test` and Redis in DB `/1` (`FLUSHDB` only, guarded by `pytest.exit` if misconfigured), and assert every non-stream Redis key has a positive TTL while `clicks` does not.
-- Current branch coverage on `app/services`: **87.54%** (`126 passed`, zero `# pragma: no cover`).
+- Automated tests isolate Postgres in `shortlink_test` and Redis in DB `/1` (`FLUSHDB` only, guarded by `pytest.exit` if misconfigured), assert every non-stream Redis key has a positive TTL while `clicks` does not, verify `503` is scoped strictly to DB errors (resolver `gaierror`, Redis errors, and outbound HTTP errors do not `503`), and confirm `create`/`login` rate limits explicitly fail open with a warning when Redis is down.
+- Current branch coverage on `app/services`: **87.54%** (`128 passed`, zero `# pragma: no cover`).
 
 ## Security verification (`TRUSTED_PROXY_IPS`)
 
@@ -112,29 +112,39 @@ Tested live against the running `app` container with `-H "X-Forwarded-For: 203.0
 
 ### Test environment
 
-- **Hardware:** AMD Ryzen 5 5625U (6 cores / 12 threads), 14 GiB RAM, Linux 7.0.0-38-generic
+- **Hardware:** AMD Ryzen 5 5625U (6 cores / 12 threads), 16 GiB RAM, Linux 7.0.0-38-generic
 - **Docker:** Engine 29.10.0, 12 CPUs / ~14.5 GiB available (Redis currently configured with `--maxmemory 512mb --maxmemory-policy volatile-lru`; no CPU/RAM cap on `app`/`worker`/`postgres`)
 - **Workload:** Locust 2.48.0 (`--headless --processes 4`), Zipf distribution (`s=1.2`) over `2,000` pre-warmed short codes + `2%` random unknown codes (`404` negative-cache path), using `docker-compose.loadtest.yml` (**synthetic single-IP benchmarks only — never use in production**). Follow-up runs isolate data under disabled user `loadtest@shortlink.local` with prefix `lt_0000`–`lt_1999` (cleaned afterwards with `python -m loadtest.cleanup`).
 
-### Results
+### Results (client-side vs server-side latency)
 
-| Run | Redis RTTs / hit | `GET /{code}` req/s | Aggregated req/s | `GET /{code}` p50 | `GET /{code}` p95 | `GET /{code}` p99 | Agg p99 | Failures |
-|-----|------------------|---------------------|------------------|-------------------|-------------------|-------------------|---------|----------|
-| 20s warm (`u=80`, separate calls, Redis `256mb allkeys-lru`) | 3 | 1,981.56 | 2,022.36 | 38 ms | 50 ms | 62 ms | — | 0.00% |
-| 20s warm (`u=80`, Lua hot path, Redis `256mb allkeys-lru`) | **1** | **2,330.99** | **2,378.96** | **30 ms** | **44 ms** | 69 ms | — | **0.00%** |
-| 30s fixed-rate (`u=120`, `LOADTEST_PER_USER_RPS=10`, `512mb volatile-lru`) | **1** | 1,151.61 | 1,177.56 *(1,199.50 steady)* | **18 ms** | **47 ms** | 90 ms | 91 ms | **0.00%** |
-| 15s saturation spike (`u=200`, unbounded, `512mb volatile-lru`) | **1** | 1,824.78 | 1,860.54 | 97 ms | 150 ms | **180 ms** | **230 ms** | **0.00%** |
+Client-side percentiles are measured by Locust over the Docker network; server-side percentiles are computed from exact `Server-Timing: app;dur=<ms>` response headers aggregated via fixed-bucket histograms across all 4 Locust workers (`app/core/security_headers.py`, emitted on `GET` `302`/`404`/`410` only — never on auth endpoints).
 
-- **p99 under saturation (honest result):** On this single 6C/12T laptop with 4 Uvicorn workers, throughput peaks near `u=80` (`2,331` `GET /{code}` rps, p99 `69 ms`). Pushing concurrency to `u=200` saturates the stack, dropping throughput to `1,861` agg rps and raising p99 to `180 ms` (`GET /{code}`) / `230 ms` (aggregated). Even at `~1,200 rps` fixed-rate, Locust's `constant_throughput(10)` pacing introduces periodic bursts that push p99 to `90 ms` (while p50 stays `18 ms` and p95 stays `47 ms`). The `5,000 rps` peak design target exceeds what this single dev machine can sustain and requires horizontal scaling.
-- **Not yet executed:** The full **10-minute fixed-rate (~1,200 rps)** run and **30–60-minute soak** run have not been executed yet; the reproducible profile is ready in [`loadtest/README.md`](loadtest/README.md) (`LOADTEST_PER_USER_RPS=10`).
+| Run | `GET /{code}` req/s | Agg req/s | Client p50 / p95 / p99 | Server p50 / p95 / p99 | Server max | Failures |
+|-----|---------------------|-----------|------------------------|------------------------|------------|----------|
+| 20s warm (`u=80`, 3 RTTs, `256mb allkeys-lru`) | 1,981.56 | 2,022.36 | 38 / 50 / 62 ms | *(pre-`Server-Timing`)* | — | 0.00% |
+| 20s warm (`u=80`, 1-RTT Lua, `256mb allkeys-lru`) | **2,330.99** | **2,378.96** | 30 / 44 / 69 ms | *(pre-`Server-Timing`)* | — | **0.00%** |
+| 30s fixed-rate (`u=120`, `10 rps/u`, `512mb volatile-lru`) | 1,151.61 | 1,177.56 | 18 / 47 / 90 ms | *(pre-`Server-Timing`)* | — | **0.00%** |
+| 15s saturation spike (`u=200`, unbounded, `512mb volatile-lru`) | 1,824.78 | 1,860.54 | 97 / 150 / 180 ms *(230 agg)* | *(pre-`Server-Timing`)* | — | **0.00%** |
+| **10-min fixed-rate** (`u=120`, `10 rps/u`, `718,047` reqs) | 1,172.56 | **1,196.55** | **7 / 34 / 81 ms** | **4.8 / 26.0 / 61.0 ms** *(avg 8.58)* | 263.83 ms | **0.00%** |
+| **30-min soak** (`u=120`, `10 rps/u`, `2,127,687` reqs, warm `704k` stream) | 1,158.45 | **1,181.97** | **14 / 97 / 140 ms** | **9.6 / 81.0 / 117.0 ms** *(avg 19.91)* | 595.32 ms | **0.00%** |
+
+`GET /{unknown}` (`404` negative-cache path) in the sustained runs:
+- **10-min (`14,395` reqs):** client `12 / 48 / 110 ms` (max `334 ms`) · server `9.8 / 40.8 / 91.0 ms` (avg `15.11`, max `291.95 ms`).
+- **30-min (`42,338` reqs):** client `24 / 160 / 210 ms` (max `893 ms`) · server `19.2 / 139.0 / 194.0 ms` (avg `35.34`, max `817.74 ms`).
+
+- **Honest verdict on `p99 < 50 ms`:** The PRD §4 stretch target of **server-side `p99 < 50 ms` is NOT met** on this single 6C/12T laptop (`61.0 ms` over 10 min, `117.0 ms` over the 30-min soak under growing `click_events` I/O contention). Server-side **p50 (`4.8 ms` / `9.6 ms`)** and 10-min **p95 (`26.0 ms`)** are well below `50 ms`, and error rate stayed **`0.00%`** across `2.85M` sustained requests. Under `u=200` saturation, throughput drops to `1,861` agg rps and client p99 reaches `180 ms` (`230 ms` agg); `5,000 rps` exceeds a single dev box.
+- **10-min & 30-min soak resource behavior (60s polling):**
+  - **10-min (`703,652` `302`s):** `db_click_delta = 703,654` (`+2` in-flight at shutdown), `pending = 0`, `lag = 0`, `drain_seconds = 0.0`, hit ratio `92.85%–93.43%` (`0.9307` overall), `redis_connected_clients = 113–114`, `pg_active_connections = 16–18`. Redis memory grew linearly `2.22M → 102.58M` (`101.73M` post-drain) from `703,659` stream entries. Container RSS: `app` `311.4 → 320.1 MiB`, `worker` `56.12 → 62.61 MiB`, `postgres` `48.96 → 203.6 MiB`, `redis` `7.63 → 108.8 MiB`.
+  - **30-min soak (`2,085,349` `302`s, continuing from `703,659` stream entries):**
+    - **`MAXLEN ~ 1,000,000` plateau verified:** `stream_xlen` hit `1,000,026` at `t=300 s` and stayed flat at `1,000,000–1,000,027`; Redis memory plateaued flat at **`143.51M–145.20M`** (no leak).
+    - **Flat app/worker memory & connections:** `app` `317.6 → 318.4 MiB`, `worker` `62.36 → 64.64 MiB`, `postgres` `198.4 → 215.6 MiB`, `redis` `109.2 → 153.3 MiB`; `redis_connected_clients = 114–117`, `pg_active_connections = 17–20`, hit ratio `92.24%–93.43%` (`0.9285` overall).
+    - **Single-worker backlog finding (`t=720 s` onward):** From `t=0–660 s`, the single worker kept pace (`pending = 24–119`, `lag = 2–69`). Once unpartitioned `click_events` passed `~1.55M` rows (`t=720 s`), single-worker throughput dipped to `~942–1,080 events/s` while traffic stayed `~1,158/s`, so `stream_lag` grew steadily to **`124,771`** (`pending = 500`, one full batch) at `t=1,801.8 s`. Once load stopped, the worker drained all `124,771` entries in **`32.09 s`** (`~3,888 events/s`), reconciling `db_click_delta = 2,085,352` vs `expected_302 = 2,085,349` (`+3` in-flight at shutdown, zero dropped events).
+    - **Production implication:** Partition `click_events` by month, batch `UPDATE urls` into one `unnest` query, and run multiple consumers in `analytics_workers` when sustaining ≥ `1,000 rps` against large tables so lag never approaches `MAXLEN ~ 1,000,000`.
 - **Optimizations made:**
   1. Replaced Starlette `BaseHTTPMiddleware` with pure ASGI middleware (`SecurityHeadersAndCsrfMiddleware`) and disabled duplicate Uvicorn access logs (`--no-access-log`); successful `302` redirects are not logged at `INFO`.
   2. Configured 4 Uvicorn worker processes with bounded SQLAlchemy/Redis pools matching the `max_connections` invariant.
   3. Combined redirect rate limiting (`INCR` + `EXPIRE`), cache lookup (`url:{code}` with precedence over `miss:{code}`), and conditional `XADD clicks` (for active links without expiry) into one atomic Lua script, cutting Redis round trips from **3 → 1** (`+17.6%` throughput, `-21%` p50, `-12%` p95).
-- **Post-run analytics reconciliation & resource snapshot:**
-  - 20s 1-RTT Lua run: Locust `302` = `46,747` · Postgres `click_count` delta = **`46,747`** (`match: true`), `pending = 0`, `lag = 0`, `drain_seconds = 0.0`, hit ratio **`92.50%`** (up from `49.19%` when `MGET` queried `miss:{code}` on every hit).
-  - 30s fixed-rate run: Locust `302` = `34,620` · Postgres `click_count` delta = **`34,620`** (`match: true`), `pending = 0`, `lag = 0`, `drain_seconds = 0.0`, hit ratio **`92.57%`**, Redis `used_memory_human = 7.15M`, Postgres active connections = `15`.
-  - 15s saturation spike: Locust `302` = `27,556` · Postgres `click_count` delta = `27,563` (`+7` in-flight requests finishing during shutdown), `pending = 0`, `lag = 0`, `drain_seconds = 0.0`, cumulative `stream_xlen = 62,183` (`34,620 + 27,563`), Redis `used_memory_human = 11.01M`, Postgres active connections = `19`.
 - **Redis eviction policy & stream buffer (`MAXLEN ~ 1,000,000`):**
   - `docker-compose.yml` configures `--maxmemory 512mb --maxmemory-policy volatile-lru`. Every non-stream key (`url:{code}`, `miss:{code}`, `rl:*`) sets a positive TTL so Redis LRU-evicts cache/rate-limit keys under pressure; the `clicks` stream has **no TTL** so unprocessed click events are not evicted.
   - Measured payload overhead is **`~148 bytes/event`** (`46,747` entries used `6.60 MiB`), so `MAXLEN ~ 1,000,000` buffers **`~141 MiB`**:
@@ -150,7 +160,7 @@ Tested live against the running `app` container with `-H "X-Forwarded-For: 203.0
 | Stop `redis` mid-run | Locust 2 procs, 20 users, 8s | `5,439` reqs, **`0.00%` failures**, degraded to Postgres fallback (`675 req/s`, p50 `24 ms`, p95 `62 ms`, max `557 ms` at cutover due to `0.5s` Redis timeout) | `docker compose start redis` → `/health` returned `ok` immediately |
 | Stop `worker` during load | Locust 2 procs, 40 users, 8s | `19,976` reqs, **`0.00%` failures**, `2,479.79 req/s`, p50 `12 ms`, p95 `19 ms`, backlog queued (`lag = 19,574`, `pending = 0`) | `docker compose start worker` → drained all `19,574` events in **`9.33 s`** (`~2,098 events/s` incl. startup) to `lag = 0, pending = 0` |
 | Restart `postgres` mid-run *(prior to `503` handler)* | Locust 2 procs, 40 users, 8s | `16,492` reqs (`2,047.46 req/s`, p50 `15 ms`, p95 `26 ms`). Warm `GET /{code}`: `16,122 / 16,134` succeeded (`0` HTTP 500s; `12` socket resets during container restart). Cold `GET /{unknown}`: `63` HTTP `500` + `2` resets during the ~1.5s DB outage | Recovered automatically with **no `app` restart**; `/health` returned `ok` |
-| Stop `postgres` *(after `503` handler + `socket.gaierror`)* | Targeted `curl` (JSON + `Accept: text/html`) on cold misses | Both returned **`503 Service Unavailable`** with **`Retry-After: 2`** (JSON `SERVICE_UNAVAILABLE` and HTML `errors/503.html`), zero `500`s | `docker compose start postgres` → `/health` returned `ok` |
+| Stop `postgres` *(scoped DB-only `503` handler via `DatabaseUnavailableError`)* | Targeted `curl` (JSON + `Accept: text/html`) on cold misses | Both returned **`503 Service Unavailable`** with **`Retry-After: 2`** (JSON `SERVICE_UNAVAILABLE` and HTML `errors/503.html`), zero `500`s | `docker compose start postgres` → `/health` returned `ok` |
 
 ## Documentation
 

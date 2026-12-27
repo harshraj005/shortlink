@@ -28,12 +28,23 @@ Uses **Locust** (`--processes` multi-process load generator) with Zipf-distribut
      shortlink-test locust -f loadtest/locustfile.py \
        --headless --processes 4 -u 80 -r 20 -t 20s --host http://app:8000
 
-   # Fixed-rate ~1,200 rps run (120 users * 10 rps; use -t 10m or -t 60m for sustained/soak)
+   # Fixed-rate ~1,200 rps run with Server-Timing histogram collection
+   # (create a writable named volume once: docker volume create shortlink_lt_metrics &&
+   #  docker run --rm --user 0 -v shortlink_lt_metrics:/metrics shortlink-test chown 100:101 /metrics)
    docker run --rm --network shortlink_default \
-     -e LOADTEST_PER_USER_RPS=10 \
-     -v "$PWD/loadtest:/app/loadtest" \
+     -e LOADTEST_PER_USER_RPS=10 -e LOADTEST_METRICS_DIR=/metrics -e LOADTEST_METRICS_TAG=10m \
+     -v "$PWD/loadtest:/app/loadtest" -v shortlink_lt_metrics:/metrics \
      shortlink-test locust -f loadtest/locustfile.py \
-       --headless --processes 4 -u 120 -r 60 -t 10m --host http://app:8000
+       --headless --only-summary --processes 4 -u 120 -r 60 -t 10m --host http://app:8000
+
+   # Poll Redis/Postgres every 60s during the run and summarize Server-Timing percentiles:
+   docker run --rm --network shortlink_default --env-file .env \
+     -e DATABASE_URL="postgresql+asyncpg://shortlink:<pw>@postgres:5432/shortlink" \
+     -e REDIS_URL="redis://redis:6379/0" \
+     -v "$PWD/loadtest:/app/loadtest" -v shortlink_lt_metrics:/metrics \
+     shortlink-test python -m loadtest.soak_monitor monitor 60 615 /metrics/monitor_10m.jsonl
+   docker run --rm -v "$PWD/loadtest:/app/loadtest" -v shortlink_lt_metrics:/metrics \
+     shortlink-test python -m loadtest.soak_monitor summarize /metrics 10m
    ```
 5. Verify Redis cache hit ratio, stream drain, and Postgres `click_count`:
    ```bash

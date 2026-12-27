@@ -165,7 +165,10 @@ Error shape: `{"error": {"code": "ALIAS_TAKEN", "message": "..."}}`. Status code
 
 - **URL validation:** only `http`/`https`, max 2048 chars, no credentials in URL, reject `localhost`, `*.local`, `*.internal`, private/link-local/loopback IPs (both literal and after async create-time DNS resolution), and the app's own domain (prevents redirect loops). DNS resolution errors/timeouts fail open so transient DNS glitches do not block valid links; create-time DNS checks do not prevent later DNS rebinding (mitigated because redirects return `302` to the visitor rather than fetching server-side).
 - **Malicious links:** domain blocklist (`app/core/blocklist.txt`), optional Google Safe Browsing Lookup API check on create (key in `.env`, 2 s timeout, fails open on timeout/5xx). Future work: migrate to the Safe Browsing Update API (local hash-prefix database) to eliminate per-create external API dependency.
-- **Rate limits (Redis):** create 30/hour/user; login 5/min/IP+email; redirects 300/min/IP (generous); global per-IP cap at the proxy.
+- **Rate limits (Redis) and outage behavior:** create 30/hour/user; login 5/min/IP+email; redirects 300/min/IP (generous); global per-IP cap at the proxy. All rate limits depend on Redis; **while Redis is unavailable, rate limiting is unavailable and explicitly fails open** (logging a `WARNING` with `scope`, `fail_open=True`, and exception type only — never IPs, emails, or URLs):
+  - **Redirects (`GET /{code}`):** fail open so visitors keep resolving short links from Postgres.
+  - **Create (`POST /api/v1/urls`) and Login (`POST /api/v1/auth/login`):** explicitly fail open (`CREATE_RATE_LIMIT_FAIL_OPEN = True`, `LOGIN_RATE_LIMIT_FAIL_OPEN = True`) to prioritize availability during transient Redis outages.
+  - **Production mitigation:** Because Redis outages temporarily disable login brute-force throttling and link-creation quotas, configure a coarse per-IP rate limit at the reverse proxy/edge (e.g., Nginx or CDN) in production.
 - **Auth:** argon2 hashing, httpOnly + Secure + SameSite=Lax cookie, CSRF token on UI forms, constant-time login failure messages.
 - **Privacy:** store only a salted hash of the visitor IP.
 - **Headers:** `X-Content-Type-Options`, `Referrer-Policy`, `X-Frame-Options`, strict `Content-Security-Policy` on API responses (`default-src 'self'; frame-ancestors 'none'`) and UI pages (no `'unsafe-inline'` in `script-src`, pinned `htmx` with SRI).
@@ -178,7 +181,7 @@ Error shape: `{"error": {"code": "ALIAS_TAKEN", "message": "..."}}`. Status code
 - Stateless app instances behind a load balancer; health checks on `/health`.
 - Redis failure → fall back to Postgres (slower but correct). Analytics failure → drop events, never fail the redirect.
 - Redis `volatile-lru` (`512mb`) ensures cache and rate-limit keys (all with TTLs) absorb memory pressure while the TTL-free `clicks` stream is protected from LRU eviction.
-- PostgreSQL unavailability (connection refused/reset, DNS lookup failures during restarts, or pool timeouts) returns `503 Service Unavailable` with `Retry-After: 2` (JSON for API/default, HTML `errors/503.html` for browsers) instead of `500`.
+- PostgreSQL unavailability — scoped strictly to SQLAlchemy `OperationalError`/`InterfaceError`/`DBAPIError`/pool `TimeoutError` and `DatabaseUnavailableError` raised when opening an `asyncpg` connection in `app/db/session.py` — returns `503 Service Unavailable` with `Retry-After: 2` (JSON for API/default, HTML `errors/503.html` for browsers) instead of `500`. Resolver `socket.gaierror`, Redis errors, and outbound HTTP errors are never caught by this handler.
 - Postgres: backups + PITR, then a streaming replica for failover and read scaling.
 - Consumer groups (with `XAUTOCLAIM` recovery for dead consumers) and commit-then-`XACK` ordering provide at-least-once analytics delivery across worker restarts; a crash between Postgres `COMMIT` and Redis `XACK` may replay that batch and slightly overcount `click_count`.
 - Cache invalidation on every mutation to keep "short URL → correct URL" invariant.
