@@ -9,12 +9,21 @@ from app.core.security import SESSION_COOKIE_NAME, decode_access_token
 from app.db.models import User
 from app.db.session import get_db
 from app.services import auth_service
+from app.services.analytics import AnalyticsPublisher
 from app.services.cache import UrlCache
 
 
 def get_cache(request: Request) -> UrlCache:
     """Provide a UrlCache backed by the application's Redis client."""
     return UrlCache(request.app.state.redis)
+
+
+def get_analytics_publisher(
+    request: Request,
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> AnalyticsPublisher:
+    """Provide an AnalyticsPublisher backed by Redis and IP_HASH_SALT."""
+    return AnalyticsPublisher(request.app.state.redis, settings.IP_HASH_SALT)
 
 
 def _extract_token(request: Request) -> str | None:

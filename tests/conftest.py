@@ -11,12 +11,13 @@ from sqlalchemy import text
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
-from app.api.deps import get_cache
+from app.api.deps import get_analytics_publisher, get_cache
 from app.core.config import get_settings
 from app.core.security import SESSION_COOKIE_NAME, create_access_token, hash_password
 from app.db.models import User
 from app.db.session import create_engine_from_url, create_session_factory, get_db
 from app.main import app
+from app.services.analytics import AnalyticsPublisher
 from app.services.cache import UrlCache
 
 
@@ -142,8 +143,12 @@ async def async_client(
     def override_get_cache() -> UrlCache:
         return UrlCache(test_redis)
 
+    def override_get_analytics() -> AnalyticsPublisher:
+        return AnalyticsPublisher(test_redis, get_settings().IP_HASH_SALT)
+
     app.dependency_overrides[get_db] = override_get_db
     app.dependency_overrides[get_cache] = override_get_cache
+    app.dependency_overrides[get_analytics_publisher] = override_get_analytics
     try:
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
@@ -179,8 +184,12 @@ async def auth_client(
     def override_get_cache() -> UrlCache:
         return UrlCache(test_redis)
 
+    def override_get_analytics() -> AnalyticsPublisher:
+        return AnalyticsPublisher(test_redis, get_settings().IP_HASH_SALT)
+
     app.dependency_overrides[get_db] = override_get_db
     app.dependency_overrides[get_cache] = override_get_cache
+    app.dependency_overrides[get_analytics_publisher] = override_get_analytics
     token = create_access_token(auth_user.id, get_settings())
     try:
         transport = httpx.ASGITransport(app=app)
