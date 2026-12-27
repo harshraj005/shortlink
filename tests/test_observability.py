@@ -1,5 +1,6 @@
 import json
 import logging
+import re
 import socket
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock
@@ -9,20 +10,24 @@ import pytest
 from redis.asyncio import Redis
 from redis.exceptions import ConnectionError as RedisConnectionError
 from sqlalchemy import func, select
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import DBAPIError, OperationalError
+from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import get_http_client
+from app.api.deps import get_http_client, get_redis
 from app.core.config import Settings, get_settings
 from app.core.exceptions import RateLimitError, UrlNotFoundError
 from app.core.logging import JsonLogFormatter, configure_logging
 from app.db.models import ClickEvent, Url
-from app.db.session import create_engine_from_url, create_session_factory
+from app.db.session import DatabaseUnavailableError, create_engine_from_url, create_session_factory
 from app.main import app
+from app.services import url_validator
 from app.services.analytics import CLICKS_STREAM_KEY
 from app.services.cache import miss_key, url_key
 from app.services.redirect_hot_path import execute_redirect_hot_path
 from app.worker.analytics_worker import AnalyticsWorker
+
+_SERVER_TIMING_RE = re.compile(r"app;dur=([0-9]+(?:\.[0-9]+)?)")
 
 
 def test_default_redirect_rate_limit_remains_300_per_minute() -> None:
@@ -319,36 +324,100 @@ async def test_future_expiry_link_records_all_clicks_after_worker_flush(
 
 
 async def test_db_unavailable_returns_503_with_retry_after(
+    auth_client: httpx.AsyncClient,
     async_client: httpx.AsyncClient,
     db_session: AsyncSession,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Database connection failures return 503 + Retry-After (JSON and HTML)."""
+    """Only DB errors return 503 + Retry-After; non-DB gaierror/Redis/HTTP errors do not."""
+    for exc in (
+        OperationalError("SELECT 1", {}, ConnectionRefusedError("postgres down")),
+        DBAPIError("SELECT 1", {}, ConnectionResetError("connection lost")),
+        SQLAlchemyTimeoutError("pool exhausted"),
+        DatabaseUnavailableError("gaierror"),
+    ):
 
-    async def raise_db_down(*_args: object, **_kwargs: object) -> object:
-        raise OperationalError("SELECT 1", {}, ConnectionRefusedError("postgres down"))
+        async def raise_db_err(*_args: object, _exc: Exception = exc, **_kwargs: object) -> object:
+            raise _exc
 
-    monkeypatch.setattr(db_session, "execute", raise_db_down)
+        monkeypatch.setattr(db_session, "execute", raise_db_err)
 
-    json_resp = await async_client.get("/colddb1", follow_redirects=False)
-    assert json_resp.status_code == 503
-    assert int(json_resp.headers["retry-after"]) >= 1
-    assert json_resp.json()["error"]["code"] == "SERVICE_UNAVAILABLE"
+        json_resp = await async_client.get("/colddb1", follow_redirects=False)
+        assert json_resp.status_code == 503
+        assert int(json_resp.headers["retry-after"]) >= 1
+        assert json_resp.json()["error"]["code"] == "SERVICE_UNAVAILABLE"
 
-    html_resp = await async_client.get(
-        "/colddb2",
-        headers={"Accept": "text/html"},
-        follow_redirects=False,
-    )
-    assert html_resp.status_code == 503
-    assert int(html_resp.headers["retry-after"]) >= 1
-    assert "Service temporarily unavailable" in html_resp.text
+        html_resp = await async_client.get(
+            "/colddb2",
+            headers={"Accept": "text/html"},
+            follow_redirects=False,
+        )
+        assert html_resp.status_code == 503
+        assert int(html_resp.headers["retry-after"]) >= 1
+        assert "Service temporarily unavailable" in html_resp.text
 
-    async def raise_dns_down(*_args: object, **_kwargs: object) -> object:
+    # Uncaught socket.gaierror outside the DB layer must NOT be converted to 503.
+    async def raise_raw_gaierror(*_args: object, **_kwargs: object) -> object:
         raise socket.gaierror(-3, "Temporary failure in name resolution")
 
-    monkeypatch.setattr(db_session, "execute", raise_dns_down)
-    gai_resp = await async_client.get("/colddb3", follow_redirects=False)
-    assert gai_resp.status_code == 503
-    assert int(gai_resp.headers["retry-after"]) >= 1
-    assert gai_resp.json()["error"]["code"] == "SERVICE_UNAVAILABLE"
+    monkeypatch.setattr(db_session, "execute", raise_raw_gaierror)
+    transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as raw_client:
+        raw_resp = await raw_client.get("/colddb3", follow_redirects=False)
+    assert raw_resp.status_code == 500
+
+    # Restore normal execute and verify resolver gaierror, Redis, and HTTP errors do not 503.
+    monkeypatch.undo()
+    monkeypatch.setattr(
+        url_validator,
+        "resolve_hostname",
+        AsyncMock(side_effect=socket.gaierror(-3, "resolver failed")),
+    )
+    base_settings = get_settings()
+    sb_settings = Settings(
+        ENV=base_settings.ENV,
+        BASE_URL=base_settings.BASE_URL,
+        SECRET_KEY=base_settings.SECRET_KEY,
+        IP_HASH_SALT=base_settings.IP_HASH_SALT,
+        DATABASE_URL=base_settings.DATABASE_URL,
+        REDIS_URL=base_settings.REDIS_URL,
+        SAFE_BROWSING_API_KEY="sb-test-key",
+    )
+    app.dependency_overrides[get_settings] = lambda: sb_settings
+    app.dependency_overrides[get_http_client] = lambda: AsyncMock(
+        spec=httpx.AsyncClient,
+        post=AsyncMock(side_effect=httpx.ConnectError("outbound http down")),
+    )
+    broken_redis = AsyncMock(spec=Redis)
+    broken_redis.eval.side_effect = RedisConnectionError("redis down")
+    broken_redis.get.side_effect = RedisConnectionError("redis down")
+    broken_redis.delete.side_effect = RedisConnectionError("redis down")
+    app.dependency_overrides[get_redis] = lambda: broken_redis
+
+    create_resp = await auth_client.post(
+        "/api/v1/urls",
+        json={"long_url": "https://resolver-fail.example.com/ok"},
+    )
+    assert create_resp.status_code == 201
+
+
+async def test_server_timing_header_on_redirect_only(
+    async_client: httpx.AsyncClient,
+    db_session: AsyncSession,
+) -> None:
+    """Server-Timing header records server-side duration on redirects, not auth routes."""
+    db_session.add(Url(code="timing1", long_url="https://example.com/timing"))
+    await db_session.commit()
+
+    redir = await async_client.get("/timing1", follow_redirects=False)
+    assert redir.status_code == 302
+    match = _SERVER_TIMING_RE.search(redir.headers.get("server-timing", ""))
+    assert match is not None
+    assert float(match.group(1)) >= 0.0
+
+    login = await async_client.post(
+        "/api/v1/auth/login",
+        json={"email": "nobody@example.com", "password": "WrongPassword!1"},
+    )
+    assert login.status_code == 401
+    assert "server-timing" not in login.headers

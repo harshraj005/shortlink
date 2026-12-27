@@ -208,6 +208,9 @@ class SecurityHeadersAndCsrfMiddleware:
                 status_code = int(message["status"])
                 resp_headers = MutableHeaders(scope=message)
                 _apply_security_headers(resp_headers, path)
+                if method == "GET" and status_code in (302, 404, 410):
+                    duration_ms = (time.perf_counter() - start) * 1000
+                    resp_headers.setdefault("Server-Timing", f"app;dur={duration_ms:.2f}")
             await send(message)
 
         try:
