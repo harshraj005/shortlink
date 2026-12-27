@@ -6,8 +6,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_cache, get_current_user
 from app.core.config import Settings, get_settings
+from app.core.exceptions import AppError
 from app.db.models import Url, User
 from app.db.session import get_db
+from app.schemas.analytics import UrlAnalyticsResponse
 from app.schemas.url import (
     UrlCreateRequest,
     UrlCreateResponse,
@@ -15,6 +17,7 @@ from app.schemas.url import (
     UrlListResponse,
     UrlUpdateRequest,
 )
+from app.services import analytics as analytics_service
 from app.services import url_service
 from app.services.cache import UrlCache
 
@@ -146,3 +149,25 @@ async def delete_short_url(
         cache=cache,
     )
     return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.get("/{code}/analytics", response_model=UrlAnalyticsResponse)
+async def get_short_url_analytics(
+    code: str,
+    db: Annotated[AsyncSession, Depends(get_db)],
+    current_user: Annotated[User, Depends(get_current_user)],
+    days: int = Query(30),
+) -> UrlAnalyticsResponse:
+    """Return click analytics (totals, daily series, recent clicks) for an owned link."""
+    if days not in (7, 30):
+        raise AppError(
+            status_code=422,
+            code="VALIDATION_ERROR",
+            message="days must be 7 or 30.",
+        )
+    return await analytics_service.get_url_analytics(
+        session=db,
+        user_id=current_user.id,
+        code=code,
+        days=days,
+    )

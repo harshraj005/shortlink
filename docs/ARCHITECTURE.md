@@ -61,7 +61,7 @@ flowchart LR
 Update Postgres, then **delete the Redis key** (or write a tombstone) so the change takes effect immediately.
 
 ### Analytics
-Redirect handler → `XADD clicks` → worker reads batches (e.g. 500 events or 2 s) → bulk insert into `click_events` and `UPDATE urls SET click_count = click_count + n, last_accessed_at = ...` grouped by URL.
+Redirect handler → `XADD clicks` → worker reads batches (e.g. 500 events or 2 s) → bulk insert into `click_events` and `UPDATE urls SET click_count = click_count + n, last_accessed_at = ...` grouped by URL in a single Postgres transaction, then `XACK`. Delivery is **at-least-once**: if a worker crashes in the narrow window between Postgres `COMMIT` and Redis `XACK`, that batch is re-delivered on recovery and `click_count` may slightly overcount.
 
 ## 4. Short code generation
 
@@ -167,7 +167,7 @@ Error shape: `{"error": {"code": "ALIAS_TAKEN", "message": "..."}}`. Status code
 - Stateless app instances behind a load balancer; health checks on `/health`.
 - Redis failure → fall back to Postgres (slower but correct). Analytics failure → drop events, never fail the redirect.
 - Postgres: backups + PITR, then a streaming replica for failover and read scaling.
-- Idempotent worker and consumer groups so click events survive worker restarts.
+- Consumer groups (with `XAUTOCLAIM` recovery for dead consumers) and commit-then-`XACK` ordering provide at-least-once analytics delivery across worker restarts; a crash between Postgres `COMMIT` and Redis `XACK` may replay that batch and slightly overcount `click_count`.
 - Cache invalidation on every mutation to keep "short URL → correct URL" invariant.
 
 ## 10. Scaling roadmap (beyond MVP)
