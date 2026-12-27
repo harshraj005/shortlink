@@ -404,17 +404,38 @@ async def test_db_unavailable_returns_503_with_retry_after(
 async def test_server_timing_header_on_redirect_only(
     async_client: httpx.AsyncClient,
     db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Server-Timing header records server-side duration on redirects, not auth routes."""
+    """Server-Timing is off by default and emitted on redirects only when enabled."""
     db_session.add(Url(code="timing1", long_url="https://example.com/timing"))
     await db_session.commit()
 
-    redir = await async_client.get("/timing1", follow_redirects=False)
-    assert redir.status_code == 302
-    match = _SERVER_TIMING_RE.search(redir.headers.get("server-timing", ""))
+    redir_default = await async_client.get("/timing1", follow_redirects=False)
+    assert redir_default.status_code == 302
+    assert "server-timing" not in redir_default.headers
+
+    base = get_settings()
+    enabled = Settings(
+        ENV="production",
+        BASE_URL=base.BASE_URL,
+        SECRET_KEY=base.SECRET_KEY,
+        IP_HASH_SALT=base.IP_HASH_SALT,
+        DATABASE_URL=base.DATABASE_URL,
+        REDIS_URL=base.REDIS_URL,
+        ENABLE_SERVER_TIMING=True,
+    )
+    monkeypatch.setattr("app.core.security_headers.get_settings", lambda: enabled)
+
+    redir_on = await async_client.get("/timing1", follow_redirects=False)
+    assert redir_on.status_code == 302
+    match = _SERVER_TIMING_RE.search(redir_on.headers.get("server-timing", ""))
     assert match is not None
     assert float(match.group(1)) >= 0.0
 
+    # Auth endpoints never expose Server-Timing even when the flag is on.
+    broken_redis = AsyncMock(spec=Redis)
+    broken_redis.eval = AsyncMock(return_value=1)
+    app.dependency_overrides[get_redis] = lambda: broken_redis
     login = await async_client.post(
         "/api/v1/auth/login",
         json={"email": "nobody@example.com", "password": "WrongPassword!1"},

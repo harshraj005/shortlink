@@ -13,7 +13,7 @@ from redis.exceptions import RedisError
 
 from app.api.deps import get_current_user, get_redis
 from app.core.config import Settings, get_settings
-from app.core.exceptions import RateLimitError
+from app.core.exceptions import RateLimitBackendUnavailableError, RateLimitError
 from app.db.models import User
 
 logger = logging.getLogger(__name__)
@@ -24,7 +24,7 @@ CREATE_RATE_LIMIT_FAIL_OPEN = True
 
 LOGIN_LIMIT = 5
 LOGIN_WINDOW_SECONDS = 60
-LOGIN_RATE_LIMIT_FAIL_OPEN = True
+LOGIN_RATE_LIMIT_FAIL_OPEN = False
 
 REDIRECT_LIMIT = 300
 REDIRECT_WINDOW_SECONDS = 60
@@ -113,7 +113,7 @@ async def check_rate_limit(
         )
         if fail_open:
             return
-        raise
+        raise RateLimitBackendUnavailableError() from exc
 
     if count > limit:
         retry_after = max(1, window_seconds - (now % window_seconds))

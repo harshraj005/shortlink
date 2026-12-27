@@ -1,10 +1,12 @@
 import logging
+import secrets
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Annotated
 
 import httpx
-from fastapi import FastAPI, Request
+from fastapi import Depends, FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -25,14 +27,15 @@ from starlette.responses import Response
 
 from app.api.v1.auth import router as auth_v1_router
 from app.api.v1.urls import router as urls_v1_router
-from app.core.config import get_settings
-from app.core.exceptions import AppError, RateLimitError
+from app.core.config import Settings, get_settings
+from app.core.exceptions import AppError, RateLimitBackendUnavailableError, RateLimitError
 from app.core.logging import configure_logging
 from app.core.security_headers import SecurityHeadersAndCsrfMiddleware
 from app.db.session import DatabaseUnavailableError, create_engine_from_url, create_session_factory
 from app.redirect import router as redirect_router
 from app.web.routes import render_error_html
 from app.web.routes import router as web_router
+from app.worker.analytics_worker import fetch_stream_health
 
 logger = logging.getLogger(__name__)
 
@@ -85,6 +88,21 @@ async def rate_limit_error_handler(request: Request, exc: RateLimitError) -> Res
     """Render 429 rate-limit responses with Retry-After header."""
     if _wants_html(request):
         return render_error_html(request, 429, get_settings(), retry_after=exc.retry_after)
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={"error": {"code": exc.code, "message": exc.message}},
+        headers={"Retry-After": str(exc.retry_after)},
+    )
+
+
+@app.exception_handler(RateLimitBackendUnavailableError)
+async def rate_limit_backend_unavailable_handler(
+    request: Request,
+    exc: RateLimitBackendUnavailableError,
+) -> Response:
+    """Return 503 + Retry-After when a fail-closed rate limit cannot reach Redis."""
+    if _wants_html(request):
+        return render_error_html(request, 503, get_settings(), retry_after=exc.retry_after)
     return JSONResponse(
         status_code=exc.status_code,
         content={"error": {"code": exc.code, "message": exc.message}},
@@ -152,6 +170,56 @@ async def validation_error_handler(_request: Request, exc: RequestValidationErro
 async def favicon() -> FileResponse:
     """Serve the site favicon directly so it never hits the /{code} redirect route."""
     return FileResponse(STATIC_DIR / "favicon.ico", media_type="image/x-icon")
+
+
+@app.get("/health/details", include_in_schema=False)
+async def health_details(
+    request: Request,
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> JSONResponse:
+    """Internal-only health endpoint exposing Redis stream lag when HEALTH_DETAILS_TOKEN matches."""
+    provided = request.headers.get("x-health-token", "")
+    if not settings.HEALTH_DETAILS_TOKEN or not secrets.compare_digest(
+        provided, settings.HEALTH_DETAILS_TOKEN
+    ):
+        return JSONResponse(
+            status_code=404,
+            content={"error": {"code": "HTTP_ERROR", "message": "Not Found"}},
+        )
+
+    db_status = "ok"
+    redis_status = "ok"
+    stream_info: dict[str, int | float | bool] | None = None
+
+    try:
+        async with request.app.state.db_engine.connect() as conn:
+            await conn.execute(text("SELECT 1"))
+    except (SQLAlchemyError, DatabaseUnavailableError, OSError, TimeoutError) as exc:
+        logger.warning("Health details Postgres error: %s", type(exc).__name__)
+        db_status = "error"
+
+    try:
+        await request.app.state.redis.ping()
+        stream_info = await fetch_stream_health(
+            request.app.state.redis,
+            lag_warn_threshold=settings.STREAM_LAG_WARN_THRESHOLD,
+            pending_warn_threshold=settings.STREAM_PENDING_WARN_THRESHOLD,
+        )
+    except (RedisError, OSError, TimeoutError) as exc:
+        logger.warning("Health details Redis error: %s", type(exc).__name__)
+        redis_status = "error"
+
+    overall = "ok" if db_status == "ok" and redis_status == "ok" else "error"
+    status_code = 200 if overall == "ok" else 503
+    return JSONResponse(
+        status_code=status_code,
+        content={
+            "status": overall,
+            "db": db_status,
+            "redis": redis_status,
+            "stream": stream_info,
+        },
+    )
 
 
 @app.get("/health")

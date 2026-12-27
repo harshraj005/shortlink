@@ -18,14 +18,17 @@ from app.core.exceptions import (
     AliasTakenError,
     AppError,
     EmailTakenError,
+    RateLimitBackendUnavailableError,
     RateLimitError,
     UnauthorizedError,
     UrlNotFoundError,
 )
 from app.core.rate_limit import (
     CREATE_LIMIT,
+    CREATE_RATE_LIMIT_FAIL_OPEN,
     CREATE_WINDOW_SECONDS,
     LOGIN_LIMIT,
+    LOGIN_RATE_LIMIT_FAIL_OPEN,
     LOGIN_WINDOW_SECONDS,
     check_rate_limit,
     get_client_ip,
@@ -327,7 +330,10 @@ async def login_submit(
                 identifier=identity,
                 limit=LOGIN_LIMIT,
                 window_seconds=LOGIN_WINDOW_SECONDS,
+                fail_open=LOGIN_RATE_LIMIT_FAIL_OPEN,
             )
+        except RateLimitBackendUnavailableError as exc:
+            return render_error_html(request, 503, settings, retry_after=exc.retry_after)
         except RateLimitError as exc:
             return _render_page(
                 request,
@@ -509,6 +515,7 @@ async def dashboard_create_link(
             identifier=str(user.id),
             limit=CREATE_LIMIT,
             window_seconds=CREATE_WINDOW_SECONDS,
+            fail_open=CREATE_RATE_LIMIT_FAIL_OPEN,
         )
     except RateLimitError as exc:
         return _render_page(
