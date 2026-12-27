@@ -14,6 +14,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import get_settings
+from app.core.logging import configure_logging
 from app.db.models import ClickEvent, Url
 from app.db.session import create_engine_from_url, create_session_factory
 from app.services.analytics import CLICKS_STREAM_KEY
@@ -239,11 +240,19 @@ class AnalyticsWorker:
 
 async def run_worker() -> None:
     """Entrypoint wiring settings, DB engine, and Redis client for the worker process."""
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
     settings = get_settings()
-    engine = create_engine_from_url(settings.DATABASE_URL)
+    configure_logging(settings.LOG_LEVEL)
+    engine = create_engine_from_url(
+        settings.DATABASE_URL,
+        pool_size=settings.WORKER_DB_POOL_SIZE,
+        max_overflow=settings.WORKER_DB_MAX_OVERFLOW,
+    )
     session_factory = create_session_factory(engine)
-    redis_client = Redis.from_url(settings.REDIS_URL, decode_responses=True)
+    redis_client = Redis.from_url(
+        settings.REDIS_URL,
+        decode_responses=True,
+        max_connections=settings.WORKER_REDIS_MAX_CONNECTIONS,
+    )
 
     worker = AnalyticsWorker(redis_client=redis_client, session_factory=session_factory)
     loop = asyncio.get_running_loop()

@@ -9,9 +9,18 @@ from sqlalchemy.ext.asyncio import (
 )
 
 
-def create_engine_from_url(database_url: str) -> AsyncEngine:
-    """Create an async SQLAlchemy engine for the configured database URL."""
-    return create_async_engine(database_url, pool_pre_ping=True)
+def create_engine_from_url(
+    database_url: str,
+    pool_size: int = 8,
+    max_overflow: int = 8,
+) -> AsyncEngine:
+    """Create an async SQLAlchemy engine with bounded pool sizing."""
+    return create_async_engine(
+        database_url,
+        pool_pre_ping=True,
+        pool_size=pool_size,
+        max_overflow=max_overflow,
+    )
 
 
 def create_session_factory(engine: AsyncEngine) -> async_sessionmaker[AsyncSession]:

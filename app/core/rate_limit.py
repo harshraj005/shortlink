@@ -139,6 +139,24 @@ async def _redirect_key(request: Request, settings: Settings) -> str | None:
     return get_client_ip(request, settings) or "unknown"
 
 
+async def limit_redirect(
+    request: Request,
+    redis_client: Annotated[Redis, Depends(get_redis)],
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> None:
+    """Enforce configurable per-IP redirect rate limit (default 300/min/IP)."""
+    identifier = await _redirect_key(request, settings)
+    if not identifier:
+        return
+    await check_rate_limit(
+        redis_client=redis_client,
+        scope="redirect",
+        identifier=identifier,
+        limit=settings.REDIRECT_RATE_LIMIT_PER_MIN,
+        window_seconds=REDIRECT_WINDOW_SECONDS,
+    )
+
+
 async def _login_key(request: Request, settings: Settings) -> str | None:
     try:
         body = await request.body()
@@ -154,13 +172,6 @@ async def _login_key(request: Request, settings: Settings) -> str | None:
     raw_identity = f"{client_ip}|{email.strip().lower()}"
     return hashlib.sha256(raw_identity.encode("utf-8")).hexdigest()[:32]
 
-
-limit_redirect = rate_limit_dependency(
-    scope="redirect",
-    limit=REDIRECT_LIMIT,
-    window_seconds=REDIRECT_WINDOW_SECONDS,
-    key_fn=_redirect_key,
-)
 
 limit_login = rate_limit_dependency(
     scope="login",

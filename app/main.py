@@ -19,6 +19,7 @@ from app.api.v1.auth import router as auth_v1_router
 from app.api.v1.urls import router as urls_v1_router
 from app.core.config import get_settings
 from app.core.exceptions import AppError, RateLimitError
+from app.core.logging import configure_logging
 from app.core.security_headers import SecurityHeadersAndCsrfMiddleware
 from app.db.session import create_engine_from_url, create_session_factory
 from app.redirect import router as redirect_router
@@ -40,12 +41,18 @@ def _wants_html(request: Request) -> bool:
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """Manage database engine, Redis client, and shared HTTP client lifecycle."""
     settings = get_settings()
-    engine = create_engine_from_url(settings.DATABASE_URL)
+    configure_logging(settings.LOG_LEVEL)
+    engine = create_engine_from_url(
+        settings.DATABASE_URL,
+        pool_size=settings.DB_POOL_SIZE,
+        max_overflow=settings.DB_MAX_OVERFLOW,
+    )
     redis_client = Redis.from_url(
         settings.REDIS_URL,
         decode_responses=True,
         socket_connect_timeout=0.5,
         socket_timeout=0.5,
+        max_connections=settings.REDIS_MAX_CONNECTIONS,
     )
     http_client = httpx.AsyncClient(timeout=2.0)
     app.state.db_engine = engine

@@ -1,0 +1,7 @@
+# Compose override for synthetic single-IP load testing ONLY.
+# Never use this override in production.
+# Usage: docker compose -f docker-compose.yml -f docker-compose.loadtest.yml up -d --build
+services:
+  app:
+    environment:
+      REDIRECT_RATE_LIMIT_PER_MIN: "1000000"
