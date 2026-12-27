@@ -302,17 +302,18 @@ async def test_redirect_rate_limit_and_redis_down_fail_open(
     assert fail_open_resp.status_code == 302
 
 
-async def test_create_and_login_rate_limits_fail_open_when_redis_down(
+async def test_login_fails_closed_503_while_create_fails_open_when_redis_down(
     auth_client: httpx.AsyncClient,
     async_client: httpx.AsyncClient,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Create and login rate limits explicitly fail open with a warning when Redis is down."""
+    """Login rate limit fails closed (503 + Retry-After) while create stays fail-open."""
     broken_redis = AsyncMock(spec=Redis)
     broken_redis.eval.side_effect = RedisConnectionError("redis down")
     broken_redis.delete.side_effect = RedisConnectionError("redis down")
     app.dependency_overrides[get_redis] = lambda: broken_redis
 
+    csrf_token = generate_csrf_token(get_settings().SECRET_KEY)
     with caplog.at_level(logging.WARNING):
         create_resp = await auth_client.post(
             "/api/v1/urls",
@@ -320,14 +321,28 @@ async def test_create_and_login_rate_limits_fail_open_when_redis_down(
         )
         assert create_resp.status_code == 201
 
-        login_resp = await async_client.post(
+        login_api = await async_client.post(
             "/api/v1/auth/login",
             json={"email": "nobody@example.com", "password": "WrongPassword!1"},
         )
-        assert login_resp.status_code == 401
+        assert login_api.status_code == 503
+        assert login_api.json()["error"]["code"] == "SERVICE_UNAVAILABLE"
+        assert int(login_api.headers["retry-after"]) >= 1
+
+        login_web = await async_client.post(
+            "/login",
+            data={
+                "email": "nobody@example.com",
+                "password": "WrongPassword!1",
+                "csrf_token": csrf_token,
+            },
+            headers={"Cookie": f"{CSRF_COOKIE_NAME}={csrf_token}"},
+        )
+        assert login_web.status_code == 503
+        assert int(login_web.headers["retry-after"]) >= 1
 
     assert "scope=create, fail_open=True" in caplog.text
-    assert "scope=login, fail_open=True" in caplog.text
+    assert "scope=login, fail_open=False" in caplog.text
 
 
 def _make_request(peer_ip: str, xff: str | None = None) -> Request:

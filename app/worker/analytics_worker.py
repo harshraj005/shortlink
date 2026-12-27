@@ -3,29 +3,77 @@ import logging
 import signal
 import socket
 import time
-from collections import defaultdict
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
 from redis.asyncio import Redis
 from redis.exceptions import RedisError, ResponseError
-from sqlalchemy import func, insert, select, update
+from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import get_settings
 from app.core.logging import configure_logging
-from app.db.models import ClickEvent, Url
 from app.db.session import DatabaseUnavailableError, create_engine_from_url, create_session_factory
-from app.services.analytics import CLICKS_STREAM_KEY
+from app.services.analytics import CLICKS_STREAM_KEY, CLICKS_STREAM_MAXLEN
 
 logger = logging.getLogger(__name__)
 
 CLICKS_CONSUMER_GROUP = "analytics_workers"
-DEFAULT_BATCH_SIZE = 500
+DEFAULT_BATCH_SIZE = 2500
 DEFAULT_BLOCK_MS = 2000
-DEFAULT_CLAIM_MIN_IDLE_MS = 5000
-DEFAULT_CLAIM_INTERVAL_SECONDS = 10.0
+# 60s prevents stealing an active worker's 2,500-5,000 row batch during brief DB stalls.
+DEFAULT_CLAIM_MIN_IDLE_MS = 60_000
+DEFAULT_CLAIM_INTERVAL_SECONDS = 30.0
+DEFAULT_LAG_WARN_THRESHOLD = 5000
+DEFAULT_PENDING_WARN_THRESHOLD = 5000
+
+_INSERT_CLICKS_SQL = text(
+    """
+    WITH inserted AS (
+        INSERT INTO click_events (url_id, clicked_at, referrer, user_agent, ip_hash)
+        SELECT t.url_id, t.clicked_at, t.referrer, t.user_agent, t.ip_hash
+        FROM unnest(
+            CAST(:url_ids AS bigint[]),
+            CAST(:clicked_ats AS timestamptz[]),
+            CAST(:referrers AS text[]),
+            CAST(:user_agents AS text[]),
+            CAST(:ip_hashes AS text[])
+        ) AS t(url_id, clicked_at, referrer, user_agent, ip_hash)
+        INNER JOIN urls u ON u.id = t.url_id
+        RETURNING url_id, clicked_at
+    )
+    SELECT url_id, COUNT(*)::bigint AS cnt, MAX(clicked_at) AS max_ts
+    FROM inserted
+    GROUP BY url_id
+    ORDER BY url_id
+    """
+)
+
+# FOR NO KEY UPDATE avoids blocking FK KEY SHARE checks from concurrent workers' INSERTs,
+# and ascending ORDER BY id guarantees deadlock-free lock acquisition across workers.
+_LOCK_URLS_SQL = text(
+    """
+    SELECT id FROM urls
+    WHERE id = ANY(CAST(:ids AS bigint[]))
+    ORDER BY id
+    FOR NO KEY UPDATE
+    """
+)
+
+_UPDATE_URL_COUNTS_SQL = text(
+    """
+    UPDATE urls AS u
+    SET click_count = u.click_count + v.cnt,
+        last_accessed_at = GREATEST(COALESCE(u.last_accessed_at, v.max_ts), v.max_ts)
+    FROM unnest(
+        CAST(:ids AS bigint[]),
+        CAST(:cnts AS bigint[]),
+        CAST(:max_ts AS timestamptz[])
+    ) AS v(id, cnt, max_ts)
+    WHERE u.id = v.id
+    """
+)
 
 
 @dataclass(slots=True, frozen=True)
@@ -62,6 +110,44 @@ def _parse_stream_entry(entry_id: str, fields: dict[str, str]) -> ParsedClickEve
     )
 
 
+async def fetch_stream_health(
+    redis_client: Redis,
+    lag_warn_threshold: int = DEFAULT_LAG_WARN_THRESHOLD,
+    pending_warn_threshold: int = DEFAULT_PENDING_WARN_THRESHOLD,
+) -> dict[str, int | float | bool]:
+    """Read stream length, pending count, consumer count, and consumer-group lag from Redis."""
+    xlen = int(await redis_client.xlen(CLICKS_STREAM_KEY))
+    pending_count = 0
+    group_lag = 0
+    consumers = 0
+    try:
+        pending_info = await redis_client.xpending(CLICKS_STREAM_KEY, CLICKS_CONSUMER_GROUP)
+        pending_count = int(pending_info["pending"])
+        groups = await redis_client.xinfo_groups(CLICKS_STREAM_KEY)
+        for group in groups:
+            if group.get("name") == CLICKS_CONSUMER_GROUP:
+                group_lag = int(group.get("lag") or 0)
+                consumers = int(group.get("consumers") or 0)
+                break
+    except ResponseError:
+        pass
+
+    lag_ratio = round(group_lag / CLICKS_STREAM_MAXLEN, 4) if CLICKS_STREAM_MAXLEN else 0.0
+    trim_risk = group_lag > int(CLICKS_STREAM_MAXLEN * 0.5)
+    # Warn on lag/pending only (not xlen), because MAXLEN ~ 1M retains acked entries.
+    warn = group_lag > lag_warn_threshold or pending_count > pending_warn_threshold or trim_risk
+    return {
+        "xlen": xlen,
+        "maxlen": CLICKS_STREAM_MAXLEN,
+        "pending": pending_count,
+        "lag": group_lag,
+        "lag_ratio": lag_ratio,
+        "consumers": consumers,
+        "trim_risk": trim_risk,
+        "warn": warn,
+    }
+
+
 class AnalyticsWorker:
     """Consumes click events from Redis Streams in batches and persists them to Postgres."""
 
@@ -74,6 +160,8 @@ class AnalyticsWorker:
         block_ms: int = DEFAULT_BLOCK_MS,
         claim_min_idle_ms: int = DEFAULT_CLAIM_MIN_IDLE_MS,
         claim_interval_seconds: float = DEFAULT_CLAIM_INTERVAL_SECONDS,
+        lag_warn_threshold: int = DEFAULT_LAG_WARN_THRESHOLD,
+        pending_warn_threshold: int = DEFAULT_PENDING_WARN_THRESHOLD,
     ) -> None:
         self._redis = redis_client
         self._session_factory = session_factory
@@ -82,6 +170,8 @@ class AnalyticsWorker:
         self._block_ms = block_ms
         self._claim_min_idle_ms = claim_min_idle_ms
         self._claim_interval_seconds = claim_interval_seconds
+        self._lag_warn_threshold = lag_warn_threshold
+        self._pending_warn_threshold = pending_warn_threshold
         self._stop_event = asyncio.Event()
 
     def request_stop(self) -> None:
@@ -101,6 +191,31 @@ class AnalyticsWorker:
             if "BUSYGROUP" not in str(exc):
                 raise
 
+    async def check_stream_health(self) -> dict[str, int | float | bool]:
+        """Log a warning if Redis stream lag, pending count, or size approaches thresholds."""
+        health = await fetch_stream_health(
+            self._redis,
+            lag_warn_threshold=self._lag_warn_threshold,
+            pending_warn_threshold=self._pending_warn_threshold,
+        )
+        if health["trim_risk"]:
+            logger.warning(
+                "Click stream lag exceeded 50%% of MAXLEN (%d/%d): risk of trimming unprocessed "
+                "events (pending=%d consumers=%d)",
+                health["lag"],
+                health["maxlen"],
+                health["pending"],
+                health["consumers"],
+            )
+        elif health["warn"]:
+            logger.warning(
+                "Click stream threshold exceeded: lag=%d pending=%d consumers=%d",
+                health["lag"],
+                health["pending"],
+                health["consumers"],
+            )
+        return health
+
     async def _persist_and_ack(self, raw_entries: list[tuple[str, dict[str, str]]]) -> int:
         if not raw_entries:
             return 0
@@ -115,48 +230,41 @@ class AnalyticsWorker:
 
         persisted_count = 0
         if parsed_events:
-            url_ids = {event.url_id for event in parsed_events}
+            url_ids = [event.url_id for event in parsed_events]
+            clicked_ats = [event.clicked_at for event in parsed_events]
+            referrers = [event.referrer for event in parsed_events]
+            user_agents = [event.user_agent for event in parsed_events]
+            ip_hashes = [event.ip_hash for event in parsed_events]
+
             async with self._session_factory() as session, session.begin():
-                existing_ids = set(
-                    (await session.execute(select(Url.id).where(Url.id.in_(url_ids)))).scalars()
-                )
-
-                valid_events = [event for event in parsed_events if event.url_id in existing_ids]
-                if valid_events:
-                    click_rows = [
+                agg_rows = (
+                    await session.execute(
+                        _INSERT_CLICKS_SQL,
                         {
-                            "url_id": event.url_id,
-                            "clicked_at": event.clicked_at,
-                            "referrer": event.referrer,
-                            "user_agent": event.user_agent,
-                            "ip_hash": event.ip_hash,
-                        }
-                        for event in valid_events
-                    ]
-                    await session.execute(insert(ClickEvent), click_rows)
+                            "url_ids": url_ids,
+                            "clicked_ats": clicked_ats,
+                            "referrers": referrers,
+                            "user_agents": user_agents,
+                            "ip_hashes": ip_hashes,
+                        },
+                    )
+                ).all()
 
-                    counts: dict[int, int] = defaultdict(int)
-                    latest_ts: dict[int, datetime] = {}
-                    for event in valid_events:
-                        counts[event.url_id] += 1
-                        prev = latest_ts.get(event.url_id)
-                        if prev is None or event.clicked_at > prev:
-                            latest_ts[event.url_id] = event.clicked_at
+                if agg_rows:
+                    sorted_ids = [int(row.url_id) for row in agg_rows]
+                    sorted_cnts = [int(row.cnt) for row in agg_rows]
+                    sorted_max_ts = [row.max_ts for row in agg_rows]
 
-                    for url_id, count in counts.items():
-                        max_ts = latest_ts[url_id]
-                        await session.execute(
-                            update(Url)
-                            .where(Url.id == url_id)
-                            .values(
-                                click_count=Url.click_count + count,
-                                last_accessed_at=func.greatest(
-                                    func.coalesce(Url.last_accessed_at, max_ts),
-                                    max_ts,
-                                ),
-                            )
-                        )
-                    persisted_count = len(valid_events)
+                    await session.execute(_LOCK_URLS_SQL, {"ids": sorted_ids})
+                    await session.execute(
+                        _UPDATE_URL_COUNTS_SQL,
+                        {
+                            "ids": sorted_ids,
+                            "cnts": sorted_cnts,
+                            "max_ts": sorted_max_ts,
+                        },
+                    )
+                    persisted_count = sum(sorted_cnts)
 
         # Commit-then-XACK ordering guarantees at-least-once delivery.
         await self._redis.xack(CLICKS_STREAM_KEY, CLICKS_CONSUMER_GROUP, *ack_ids)
@@ -224,12 +332,14 @@ class AnalyticsWorker:
         """Run the continuous consumer loop until stop is requested."""
         await self.ensure_group()
         await self.reclaim_pending()
+        await self.check_stream_health()
         last_claim_check = time.monotonic()
 
         while not self._stop_event.is_set():
             try:
                 if time.monotonic() - last_claim_check >= self._claim_interval_seconds:
                     await self.reclaim_pending()
+                    await self.check_stream_health()
                     last_claim_check = time.monotonic()
 
                 await self._read_group(stream_id=">", block_ms=self._block_ms)
@@ -260,12 +370,21 @@ async def run_worker() -> None:
         max_connections=settings.WORKER_REDIS_MAX_CONNECTIONS,
     )
 
-    worker = AnalyticsWorker(redis_client=redis_client, session_factory=session_factory)
+    worker = AnalyticsWorker(
+        redis_client=redis_client,
+        session_factory=session_factory,
+        consumer_name=settings.WORKER_CONSUMER_NAME or None,
+        batch_size=settings.WORKER_BATCH_SIZE,
+        claim_min_idle_ms=settings.WORKER_CLAIM_MIN_IDLE_MS,
+        claim_interval_seconds=settings.WORKER_CLAIM_INTERVAL_SECONDS,
+        lag_warn_threshold=settings.STREAM_LAG_WARN_THRESHOLD,
+        pending_warn_threshold=settings.STREAM_PENDING_WARN_THRESHOLD,
+    )
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
         loop.add_signal_handler(sig, worker.request_stop)
 
-    logger.info("Starting analytics worker")
+    logger.info("Starting analytics worker (consumer=%s)", worker._consumer_name)
     try:
         await worker.run()
     finally:

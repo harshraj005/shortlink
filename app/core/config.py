@@ -29,20 +29,31 @@ class Settings(BaseSettings):
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 60
 
     LOG_LEVEL: str = "INFO"
+    ENABLE_SERVER_TIMING: bool = False
+    HEALTH_DETAILS_TOKEN: str = ""
     REDIRECT_RATE_LIMIT_PER_MIN: int = 300
     UVICORN_WORKERS: int = 4
 
+    # Analytics worker & retention settings.
+    WORKER_BATCH_SIZE: int = 2500
+    WORKER_CLAIM_MIN_IDLE_MS: int = 60_000
+    WORKER_CLAIM_INTERVAL_SECONDS: float = 30.0
+    WORKER_CONSUMER_NAME: str = ""
+    CLICK_EVENT_RETENTION_DAYS: int = 90
+    STREAM_LAG_WARN_THRESHOLD: int = 5000
+    STREAM_PENDING_WARN_THRESHOLD: int = 5000
+
     # Pool sizing invariant (Postgres default max_connections = 100):
     # UVICORN_WORKERS * (DB_POOL_SIZE + DB_MAX_OVERFLOW)
-    #   + (WORKER_DB_POOL_SIZE + WORKER_DB_MAX_OVERFLOW) < 100
-    # Default: 4 * (8 + 8) + (4 + 4) = 72 < 100 (28 headroom).
+    #   + WORKER_REPLICAS * (WORKER_DB_POOL_SIZE + WORKER_DB_MAX_OVERFLOW) < 100
+    # Default (2 worker replicas): 4 * (8 + 8) + 2 * (4 + 4) = 80 < 100 (20 headroom).
     DB_POOL_SIZE: int = 8
     DB_MAX_OVERFLOW: int = 8
     WORKER_DB_POOL_SIZE: int = 4
     WORKER_DB_MAX_OVERFLOW: int = 4
 
     # Redis default maxclients = 10000:
-    # Default: 4 * 100 + 20 = 420 << 10000.
+    # Default (2 worker replicas): 4 * 100 + 2 * 20 = 440 << 10000.
     REDIS_MAX_CONNECTIONS: int = 100
     WORKER_REDIS_MAX_CONNECTIONS: int = 20
 

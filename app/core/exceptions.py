@@ -87,6 +87,19 @@ class RateLimitError(AppError):
         self.retry_after = max(1, retry_after)
 
 
+class RateLimitBackendUnavailableError(AppError):
+    """Raised when a fail-closed rate limit cannot reach Redis."""
+
+    def __init__(
+        self,
+        retry_after: int = 5,
+        code: str = "SERVICE_UNAVAILABLE",
+        message: str = "Authentication service temporarily unavailable. Please try again.",
+    ) -> None:
+        super().__init__(status_code=503, code=code, message=message)
+        self.retry_after = max(1, retry_after)
+
+
 class ForbiddenError(AppError):
     """Raised when CSRF validation fails or an action is forbidden."""
 

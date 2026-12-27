@@ -1,7 +1,11 @@
+import asyncio
+import logging
+import random
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock
 
 import httpx
+import pytest
 from redis.asyncio import Redis
 from redis.exceptions import ConnectionError as RedisConnectionError
 from sqlalchemy import func, select
@@ -14,7 +18,11 @@ from app.db.models import ClickEvent, Url, User
 from app.db.session import create_engine_from_url, create_session_factory
 from app.main import app
 from app.services.analytics import CLICKS_STREAM_KEY, AnalyticsPublisher, hash_ip
-from app.worker.analytics_worker import CLICKS_CONSUMER_GROUP, AnalyticsWorker
+from app.worker.analytics_worker import (
+    CLICKS_CONSUMER_GROUP,
+    DEFAULT_CLAIM_MIN_IDLE_MS,
+    AnalyticsWorker,
+)
 
 
 async def _create_user_headers(db_session: AsyncSession, email: str) -> dict[str, str]:
@@ -262,3 +270,158 @@ async def test_analytics_endpoint_enforces_auth_and_ownership(
     await auth_client.delete("/api/v1/urls/priv-stat")
     deleted_resp = await auth_client.get("/api/v1/urls/priv-stat/analytics")
     assert deleted_resp.status_code == 404
+
+
+async def test_two_workers_concurrent_and_mid_batch_crash_recovery(
+    db_session: AsyncSession,
+    test_redis: Redis,
+    migrated_test_db: str,
+) -> None:
+    """Two concurrent workers avoid deadlocks/double counting and reclaim abandoned batches."""
+    assert DEFAULT_CLAIM_MIN_IDLE_MS == 60_000
+
+    urls = [Url(code=f"mw{i}", long_url=f"https://example.com/mw/{i}") for i in range(5)]
+    db_session.add_all(urls)
+    await db_session.commit()
+    url_ids = [u.id for u in urls]
+
+    expected_per_url: dict[int, int] = {uid: 0 for uid in url_ids}
+    rng = random.Random(42)
+    publisher_ts = datetime.now(UTC).isoformat()
+    for _ in range(120):
+        uid = rng.choice(url_ids)
+        expected_per_url[uid] += 1
+        await test_redis.xadd(
+            CLICKS_STREAM_KEY,
+            {"url_id": str(uid), "clicked_at": publisher_ts, "ip_hash": "h"},
+        )
+    # Invalid url_id must be filtered cleanly by JOIN urls without failing the batch.
+    await test_redis.xadd(
+        CLICKS_STREAM_KEY,
+        {"url_id": "999999999", "clicked_at": publisher_ts, "ip_hash": "h"},
+    )
+
+    engine = create_engine_from_url(migrated_test_db, pool_size=4, max_overflow=4)
+    try:
+        sf = create_session_factory(engine)
+        worker_a = AnalyticsWorker(
+            redis_client=test_redis,
+            session_factory=sf,
+            consumer_name="worker-a",
+            batch_size=15,
+            claim_min_idle_ms=0,
+        )
+        worker_b = AnalyticsWorker(
+            redis_client=test_redis,
+            session_factory=sf,
+            consumer_name="worker-b",
+            batch_size=15,
+            claim_min_idle_ms=DEFAULT_CLAIM_MIN_IDLE_MS,
+        )
+        await worker_a.ensure_group()
+
+        # Simulate worker-a dying mid-batch with 15 unacked entries.
+        abandoned = await test_redis.xreadgroup(
+            groupname=CLICKS_CONSUMER_GROUP,
+            consumername="worker-a",
+            streams={CLICKS_STREAM_KEY: ">"},
+            count=15,
+        )
+        assert len(abandoned[0][1]) == 15
+
+        # Live workers with 60s min-idle never steal each other's (or worker-a's fresh) batch.
+        worker_c = AnalyticsWorker(
+            redis_client=test_redis,
+            session_factory=sf,
+            consumer_name="worker-c",
+            batch_size=15,
+            claim_min_idle_ms=DEFAULT_CLAIM_MIN_IDLE_MS,
+        )
+        live_totals = await asyncio.gather(worker_b.process_once(), worker_c.process_once())
+        assert sum(live_totals) == 105
+
+        # Once idle timeout elapses (simulated with claim_min_idle_ms=0), survivor reclaims it.
+        reclaimer = AnalyticsWorker(
+            redis_client=test_redis,
+            session_factory=sf,
+            consumer_name="worker-b",
+            batch_size=15,
+            claim_min_idle_ms=0,
+        )
+        reclaimed = await reclaimer.process_once()
+        assert reclaimed == 15
+    finally:
+        await engine.dispose()
+
+    db_session.expire_all()
+    for uid, expected in expected_per_url.items():
+        row = (await db_session.execute(select(Url).where(Url.id == uid))).scalar_one()
+        assert row.click_count == expected
+        raw_count = await db_session.scalar(
+            select(func.count()).select_from(ClickEvent).where(ClickEvent.url_id == uid)
+        )
+        assert raw_count == expected
+
+    pending = await test_redis.xpending(CLICKS_STREAM_KEY, CLICKS_CONSUMER_GROUP)
+    assert pending["pending"] == 0
+
+
+async def test_worker_logs_warning_when_stream_lag_exceeds_threshold(
+    test_redis: Redis,
+    migrated_test_db: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """check_stream_health warns on lag/pending and >50% MAXLEN only, never on xlen alone."""
+    now_iso = datetime.now(UTC).isoformat()
+    for _ in range(5):
+        await test_redis.xadd(CLICKS_STREAM_KEY, {"url_id": "1", "clicked_at": now_iso})
+
+    engine = create_engine_from_url(migrated_test_db)
+    try:
+        worker = AnalyticsWorker(
+            redis_client=test_redis,
+            session_factory=create_session_factory(engine),
+            consumer_name="lag-warn-worker",
+            lag_warn_threshold=2,
+        )
+        await worker.ensure_group()
+        with caplog.at_level(logging.WARNING):
+            health = await worker.check_stream_health()
+        assert health["lag"] == 5
+        assert health["trim_risk"] is False
+        assert health["warn"] is True
+        assert "Click stream threshold exceeded" in caplog.text
+
+        # High xlen with lag=0 and pending=0 must NOT trigger a warning.
+        mock_redis = AsyncMock(spec=Redis)
+        mock_redis.xlen = AsyncMock(return_value=1_000_000)
+        mock_redis.xpending = AsyncMock(return_value={"pending": 0})
+        mock_redis.xinfo_groups = AsyncMock(
+            return_value=[{"name": CLICKS_CONSUMER_GROUP, "lag": 0, "consumers": 2}]
+        )
+        quiet_worker = AnalyticsWorker(
+            redis_client=mock_redis,
+            session_factory=create_session_factory(engine),
+            consumer_name="quiet-worker",
+            lag_warn_threshold=5000,
+        )
+        caplog.clear()
+        with caplog.at_level(logging.WARNING):
+            quiet_health = await quiet_worker.check_stream_health()
+        assert quiet_health["xlen"] == 1_000_000
+        assert quiet_health["warn"] is False
+        assert quiet_health["trim_risk"] is False
+        assert caplog.text == ""
+
+        # lag > 50% of MAXLEN logs an explicit trimming-risk WARNING.
+        mock_redis.xinfo_groups = AsyncMock(
+            return_value=[{"name": CLICKS_CONSUMER_GROUP, "lag": 550_000, "consumers": 2}]
+        )
+        caplog.clear()
+        with caplog.at_level(logging.WARNING):
+            risk_health = await quiet_worker.check_stream_health()
+        assert risk_health["trim_risk"] is True
+        assert risk_health["warn"] is True
+        assert "risk of trimming unprocessed events" in caplog.text
+    finally:
+        await engine.dispose()

@@ -7,13 +7,11 @@ import time
 from pathlib import Path
 
 from redis.asyncio import Redis
-from redis.exceptions import RedisError
 from sqlalchemy import text
 
 from app.core.config import get_settings
 from app.db.session import create_engine_from_url, create_session_factory
-from app.services.analytics import CLICKS_STREAM_KEY
-from app.worker.analytics_worker import CLICKS_CONSUMER_GROUP
+from app.worker.analytics_worker import fetch_stream_health
 
 
 def _percentile(bounds: list[float | None], counts: list[int], total: int, q: float) -> float:
@@ -106,18 +104,11 @@ async def monitor_loop(interval_s: float, duration_s: float, out_path: str) -> N
                 hit_ratio = round(dh / (dh + dm), 4) if (dh + dm) > 0 else 0.0
             prev_hits, prev_misses = hits, misses
 
-            xlen = await redis_client.xlen(CLICKS_STREAM_KEY)
-            pending_count = -1
-            group_lag = -1
-            try:
-                pending = await redis_client.xpending(CLICKS_STREAM_KEY, CLICKS_CONSUMER_GROUP)
-                pending_count = int(pending["pending"])
-                groups = await redis_client.xinfo_groups(CLICKS_STREAM_KEY)
-                for group in groups:
-                    if group.get("name") == CLICKS_CONSUMER_GROUP:
-                        group_lag = int(group.get("lag") or 0)
-            except RedisError:
-                pass
+            stream_health = await fetch_stream_health(
+                redis_client,
+                lag_warn_threshold=settings.STREAM_LAG_WARN_THRESHOLD,
+                pending_warn_threshold=settings.STREAM_PENDING_WARN_THRESHOLD,
+            )
 
             async with session_factory() as session:
                 pg_conns = int(
@@ -137,6 +128,27 @@ async def monitor_loop(interval_s: float, duration_s: float, out_path: str) -> N
                     )
                     or 0
                 )
+                partition_count = int(
+                    await session.scalar(
+                        text(
+                            "SELECT count(*) FROM pg_inherits "
+                            "JOIN pg_class parent ON pg_inherits.inhparent = parent.oid "
+                            "WHERE parent.relname = 'click_events'"
+                        )
+                    )
+                    or 0
+                )
+                click_events_est = int(
+                    await session.scalar(
+                        text(
+                            "SELECT COALESCE(SUM(pg_class.reltuples)::bigint, 0) FROM pg_class "
+                            "JOIN pg_inherits ON pg_inherits.inhrelid = pg_class.oid "
+                            "JOIN pg_class parent ON pg_inherits.inhparent = parent.oid "
+                            "WHERE parent.relname = 'click_events'"
+                        )
+                    )
+                    or 0
+                )
 
             sample = {
                 "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -145,11 +157,15 @@ async def monitor_loop(interval_s: float, duration_s: float, out_path: str) -> N
                 "redis_used_human": mem.get("used_memory_human"),
                 "redis_connected_clients": int(clients.get("connected_clients", 0)),
                 "redis_hit_ratio_interval": hit_ratio,
-                "stream_xlen": xlen,
-                "stream_pending": pending_count,
-                "stream_lag": group_lag,
+                "stream_xlen": stream_health["xlen"],
+                "stream_pending": stream_health["pending"],
+                "stream_lag": stream_health["lag"],
+                "stream_consumers": stream_health["consumers"],
+                "stream_lag_warn": stream_health["warn"],
                 "pg_active_connections": pg_conns,
                 "db_lt_clicks": lt_clicks,
+                "click_events_est_rows": click_events_est,
+                "click_events_partitions": partition_count,
             }
             await asyncio.to_thread(_append_sample, output, sample)
 
