@@ -12,7 +12,7 @@ from pydantic import ValidationError
 from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import get_cache, get_http_client, get_redis
+from app.api.deps import get_cache, get_http_client, get_redis, get_redis_breaker
 from app.core.config import Settings, get_settings
 from app.core.exceptions import (
     AliasTakenError,
@@ -33,6 +33,7 @@ from app.core.rate_limit import (
     check_rate_limit,
     get_client_ip,
 )
+from app.core.redis_breaker import RedisCircuitBreaker
 from app.core.security import (
     SESSION_COOKIE_NAME,
     create_access_token,
@@ -316,6 +317,7 @@ async def login_submit(
     db: Annotated[AsyncSession, Depends(get_db)],
     redis_client: Annotated[Redis, Depends(get_redis)],
     settings: Annotated[Settings, Depends(get_settings)],
+    breaker: Annotated[RedisCircuitBreaker | None, Depends(get_redis_breaker)],
     email: str = Form(""),
     password: str = Form(""),
 ) -> Response:
@@ -331,6 +333,7 @@ async def login_submit(
                 limit=LOGIN_LIMIT,
                 window_seconds=LOGIN_WINDOW_SECONDS,
                 fail_open=LOGIN_RATE_LIMIT_FAIL_OPEN,
+                breaker=breaker,
             )
         except RateLimitBackendUnavailableError as exc:
             return render_error_html(request, 503, settings, retry_after=exc.retry_after)
@@ -499,6 +502,7 @@ async def dashboard_create_link(
     cache: Annotated[UrlCache, Depends(get_cache)],
     settings: Annotated[Settings, Depends(get_settings)],
     http_client: Annotated[httpx.AsyncClient | None, Depends(get_http_client)],
+    breaker: Annotated[RedisCircuitBreaker | None, Depends(get_redis_breaker)],
     long_url: str = Form(""),
     custom_alias: str = Form(""),
     expires_at: str = Form(""),
@@ -516,6 +520,7 @@ async def dashboard_create_link(
             limit=CREATE_LIMIT,
             window_seconds=CREATE_WINDOW_SECONDS,
             fail_open=CREATE_RATE_LIMIT_FAIL_OPEN,
+            breaker=breaker,
         )
     except RateLimitError as exc:
         return _render_page(

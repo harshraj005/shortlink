@@ -88,7 +88,8 @@ services:
   redis:
     ports: !reset []
     cpus: "1.0"
-    mem_limit: 768m
+    # 2.5x --maxmemory (512mb) gives headroom for BGREWRITEAOF fork copy-on-write pages.
+    mem_limit: 1280m
     networks:
       - backend_net
 

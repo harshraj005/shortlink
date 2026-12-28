@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import ipaddress
 import json
@@ -11,9 +12,10 @@ from fastapi import Depends, Request
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
 
-from app.api.deps import get_current_user, get_redis
+from app.api.deps import get_current_user, get_redis, get_redis_breaker
 from app.core.config import Settings, get_settings
 from app.core.exceptions import RateLimitBackendUnavailableError, RateLimitError
+from app.core.redis_breaker import RedisCircuitBreaker
 from app.db.models import User
 
 logger = logging.getLogger(__name__)
@@ -97,14 +99,26 @@ async def check_rate_limit(
     window_seconds: int,
     *,
     fail_open: bool = True,
+    breaker: RedisCircuitBreaker | None = None,
 ) -> None:
     """Enforce a Redis fixed-window limit; behavior on Redis outage is controlled by fail_open."""
+    if breaker is not None and not breaker.allow_request():
+        if fail_open:
+            return
+        raise RateLimitBackendUnavailableError()
+
     now = int(time.time())
     window_id = now // window_seconds
     key = f"rl:{scope}:{identifier}:{window_id}"
     try:
         count = int(await redis_client.eval(_INCR_WITH_EXPIRE_LUA, 1, key, str(window_seconds)))
+    except asyncio.CancelledError:
+        if breaker is not None:
+            breaker.release_cancelled_probe()
+        raise
     except (RedisError, OSError, TimeoutError, ValueError) as exc:
+        if breaker is not None:
+            breaker.record_failure(exc)
         logger.warning(
             "Redis rate limiter unavailable (scope=%s, fail_open=%s): %s",
             scope,
@@ -114,6 +128,9 @@ async def check_rate_limit(
         if fail_open:
             return
         raise RateLimitBackendUnavailableError() from exc
+
+    if breaker is not None:
+        breaker.record_success()
 
     if count > limit:
         retry_after = max(1, window_seconds - (now % window_seconds))
@@ -134,6 +151,7 @@ def rate_limit_dependency(
         request: Request,
         redis_client: Annotated[Redis, Depends(get_redis)],
         settings: Annotated[Settings, Depends(get_settings)],
+        breaker: Annotated[RedisCircuitBreaker | None, Depends(get_redis_breaker)],
     ) -> None:
         identifier = await key_fn(request, settings)
         if not identifier:
@@ -145,6 +163,7 @@ def rate_limit_dependency(
             limit=limit,
             window_seconds=window_seconds,
             fail_open=fail_open,
+            breaker=breaker,
         )
 
     return _dependency
@@ -158,6 +177,7 @@ async def limit_redirect(
     request: Request,
     redis_client: Annotated[Redis, Depends(get_redis)],
     settings: Annotated[Settings, Depends(get_settings)],
+    breaker: Annotated[RedisCircuitBreaker | None, Depends(get_redis_breaker)],
 ) -> None:
     """Enforce configurable per-IP redirect rate limit (default 300/min/IP, fails open)."""
     identifier = await _redirect_key(request, settings)
@@ -170,6 +190,7 @@ async def limit_redirect(
         limit=settings.REDIRECT_RATE_LIMIT_PER_MIN,
         window_seconds=REDIRECT_WINDOW_SECONDS,
         fail_open=REDIRECT_RATE_LIMIT_FAIL_OPEN,
+        breaker=breaker,
     )
 
 
@@ -201,6 +222,7 @@ limit_login = rate_limit_dependency(
 async def limit_create_url(
     redis_client: Annotated[Redis, Depends(get_redis)],
     current_user: Annotated[User, Depends(get_current_user)],
+    breaker: Annotated[RedisCircuitBreaker | None, Depends(get_redis_breaker)],
 ) -> None:
     """Enforce 30 link creations per hour per user (explicitly fails open on Redis outage)."""
     await check_rate_limit(
@@ -210,4 +232,5 @@ async def limit_create_url(
         limit=CREATE_LIMIT,
         window_seconds=CREATE_WINDOW_SECONDS,
         fail_open=CREATE_RATE_LIMIT_FAIL_OPEN,
+        breaker=breaker,
     )

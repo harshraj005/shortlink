@@ -33,6 +33,7 @@ _http_requests_total: Any = None
 _db_pool_size: Any = None
 _db_pool_checked_out: Any = None
 _db_pool_overflow: Any = None
+_redis_breaker_transitions_total: Any = None
 _last_pool_update = 0.0
 
 
@@ -40,6 +41,7 @@ def _ensure_initialized() -> bool:
     global _initialized, _metrics_enabled
     global _redirects_total, _cache_events_total, _redirect_duration_seconds
     global _http_requests_total, _db_pool_size, _db_pool_checked_out, _db_pool_overflow
+    global _redis_breaker_transitions_total
 
     if _initialized:
         return _metrics_enabled
@@ -87,6 +89,11 @@ def _ensure_initialized() -> bool:
         "SQLAlchemy overflow connections summed across live workers.",
         multiprocess_mode="livesum",
     )
+    _redis_breaker_transitions_total = Counter(
+        "shortlink_redis_breaker_transitions_total",
+        "Redis circuit breaker state transitions.",
+        labelnames=("to_state",),
+    )
     return True
 
 
@@ -118,6 +125,12 @@ def record_http_request(method: str, status_code: int) -> None:
     """Record an HTTP response by method and numeric status code."""
     if _ensure_initialized() and _http_requests_total is not None:
         _http_requests_total.labels(method=method, status_code=str(status_code)).inc()
+
+
+def record_redis_breaker_transition(to_state: str) -> None:
+    """Record a Redis circuit breaker state transition."""
+    if _ensure_initialized() and _redis_breaker_transitions_total is not None:
+        _redis_breaker_transitions_total.labels(to_state=to_state).inc()
 
 
 def update_db_pool_metrics(engine: Any, *, force: bool = False) -> None:

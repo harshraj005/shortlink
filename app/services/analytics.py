@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import hmac
 import logging
@@ -9,6 +10,7 @@ from redis.exceptions import RedisError
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.redis_breaker import RedisCircuitBreaker
 from app.db.models import ClickEvent
 from app.schemas.analytics import DailyClickPoint, RecentClickItem, UrlAnalyticsResponse
 from app.services import url_service
@@ -34,9 +36,15 @@ def hash_ip(ip_address: str | None, salt: str) -> str | None:
 class AnalyticsPublisher:
     """Pushes redirect click events to the Redis Stream without failing redirects."""
 
-    def __init__(self, redis_client: Redis, ip_hash_salt: str) -> None:
+    def __init__(
+        self,
+        redis_client: Redis,
+        ip_hash_salt: str,
+        breaker: RedisCircuitBreaker | None = None,
+    ) -> None:
         self._redis = redis_client
         self._ip_hash_salt = ip_hash_salt
+        self._breaker = breaker
 
     async def publish_click(
         self,
@@ -46,6 +54,8 @@ class AnalyticsPublisher:
         client_ip: str | None,
     ) -> None:
         """Append a click event to the Redis Stream; swallow and log Redis errors."""
+        if self._breaker is not None and not self._breaker.allow_request():
+            return
         fields = {
             "url_id": str(url_id),
             "clicked_at": datetime.now(UTC).isoformat(),
@@ -60,8 +70,19 @@ class AnalyticsPublisher:
                 maxlen=CLICKS_STREAM_MAXLEN,
                 approximate=True,
             )
+        except asyncio.CancelledError:
+            if self._breaker is not None:
+                self._breaker.release_cancelled_probe()
+            raise
         except (RedisError, OSError, TimeoutError) as exc:
-            logger.warning("Redis stream error in publish_click: %s", type(exc).__name__)
+            if self._breaker is not None:
+                self._breaker.record_failure(exc)
+                logger.debug("Redis stream error in publish_click: %s", type(exc).__name__)
+            else:
+                logger.warning("Redis stream error in publish_click: %s", type(exc).__name__)
+            return
+        if self._breaker is not None:
+            self._breaker.record_success()
 
 
 async def get_url_analytics(

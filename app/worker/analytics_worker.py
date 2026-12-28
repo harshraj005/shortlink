@@ -110,27 +110,56 @@ def _parse_stream_entry(entry_id: str, fields: dict[str, str]) -> ParsedClickEve
     )
 
 
+def _is_nogroup_error(exc: BaseException) -> bool:
+    return isinstance(exc, ResponseError) and "NOGROUP" in str(exc).upper()
+
+
+async def _ensure_clicks_group(redis_client: Redis) -> None:
+    """Create the consumer group at ID 0 with MKSTREAM; BUSYGROUP means another worker won the race."""
+    try:
+        await redis_client.xgroup_create(
+            CLICKS_STREAM_KEY,
+            CLICKS_CONSUMER_GROUP,
+            id="0",
+            mkstream=True,
+        )
+    except ResponseError as exc:
+        if "BUSYGROUP" not in str(exc).upper():
+            raise
+
+
 async def fetch_stream_health(
     redis_client: Redis,
     lag_warn_threshold: int = DEFAULT_LAG_WARN_THRESHOLD,
     pending_warn_threshold: int = DEFAULT_PENDING_WARN_THRESHOLD,
+    *,
+    recreate_on_nogroup: bool = False,
 ) -> dict[str, int | float | bool]:
     """Read stream length, pending count, consumer count, and consumer-group lag from Redis."""
     xlen = int(await redis_client.xlen(CLICKS_STREAM_KEY))
     pending_count = 0
     group_lag = 0
     consumers = 0
-    try:
-        pending_info = await redis_client.xpending(CLICKS_STREAM_KEY, CLICKS_CONSUMER_GROUP)
-        pending_count = int(pending_info["pending"])
-        groups = await redis_client.xinfo_groups(CLICKS_STREAM_KEY)
-        for group in groups:
-            if group.get("name") == CLICKS_CONSUMER_GROUP:
-                group_lag = int(group.get("lag") or 0)
-                consumers = int(group.get("consumers") or 0)
-                break
-    except ResponseError:
-        pass
+    for attempt in range(2):
+        try:
+            pending_info = await redis_client.xpending(CLICKS_STREAM_KEY, CLICKS_CONSUMER_GROUP)
+            pending_count = int(pending_info["pending"])
+            groups = await redis_client.xinfo_groups(CLICKS_STREAM_KEY)
+            for group in groups:
+                if group.get("name") == CLICKS_CONSUMER_GROUP:
+                    group_lag = int(group.get("lag") or 0)
+                    consumers = int(group.get("consumers") or 0)
+                    break
+            break
+        except ResponseError as exc:
+            if recreate_on_nogroup and attempt == 0 and _is_nogroup_error(exc):
+                logger.warning(
+                    "Click stream group missing (NOGROUP in XPENDING); recreating at ID 0 with MKSTREAM"
+                )
+                await _ensure_clicks_group(redis_client)
+                xlen = int(await redis_client.xlen(CLICKS_STREAM_KEY))
+                continue
+            break
 
     lag_ratio = round(group_lag / CLICKS_STREAM_MAXLEN, 4) if CLICKS_STREAM_MAXLEN else 0.0
     trim_risk = group_lag > int(CLICKS_STREAM_MAXLEN * 0.5)
@@ -179,17 +208,8 @@ class AnalyticsWorker:
         self._stop_event.set()
 
     async def ensure_group(self) -> None:
-        """Create the Redis consumer group and stream if they do not exist."""
-        try:
-            await self._redis.xgroup_create(
-                CLICKS_STREAM_KEY,
-                CLICKS_CONSUMER_GROUP,
-                id="0",
-                mkstream=True,
-            )
-        except ResponseError as exc:
-            if "BUSYGROUP" not in str(exc):
-                raise
+        """Create the Redis consumer group at ID 0 with MKSTREAM (BUSYGROUP is success)."""
+        await _ensure_clicks_group(self._redis)
 
     async def check_stream_health(self) -> dict[str, int | float | bool]:
         """Log a warning if Redis stream lag, pending count, or size approaches thresholds."""
@@ -197,6 +217,7 @@ class AnalyticsWorker:
             self._redis,
             lag_warn_threshold=self._lag_warn_threshold,
             pending_warn_threshold=self._pending_warn_threshold,
+            recreate_on_nogroup=True,
         )
         if health["trim_risk"]:
             logger.warning(
@@ -291,7 +312,17 @@ class AnalyticsWorker:
         total_processed = 0
         # First drain any entries already assigned to this consumer.
         while True:
-            fetched, persisted = await self._read_group(stream_id="0", block_ms=None)
+            try:
+                fetched, persisted = await self._read_group(stream_id="0", block_ms=None)
+            except ResponseError as exc:
+                if _is_nogroup_error(exc):
+                    logger.warning(
+                        "Click stream group missing (NOGROUP in XREADGROUP); "
+                        "recreating at ID 0 with MKSTREAM"
+                    )
+                    await self.ensure_group()
+                    return total_processed
+                raise
             total_processed += persisted
             if fetched == 0:
                 break
@@ -299,14 +330,24 @@ class AnalyticsWorker:
         # Reclaim idle pending entries from dead/other consumers via XAUTOCLAIM.
         start_id = "0-0"
         while True:
-            result = await self._redis.xautoclaim(
-                CLICKS_STREAM_KEY,
-                CLICKS_CONSUMER_GROUP,
-                self._consumer_name,
-                min_idle_time=self._claim_min_idle_ms,
-                start_id=start_id,
-                count=self._batch_size,
-            )
+            try:
+                result = await self._redis.xautoclaim(
+                    CLICKS_STREAM_KEY,
+                    CLICKS_CONSUMER_GROUP,
+                    self._consumer_name,
+                    min_idle_time=self._claim_min_idle_ms,
+                    start_id=start_id,
+                    count=self._batch_size,
+                )
+            except ResponseError as exc:
+                if _is_nogroup_error(exc):
+                    logger.warning(
+                        "Click stream group missing (NOGROUP in XAUTOCLAIM); "
+                        "recreating at ID 0 with MKSTREAM"
+                    )
+                    await self.ensure_group()
+                    return total_processed
+                raise
             next_start_id, claimed_entries = result[0], result[1]
             if not claimed_entries:
                 break
@@ -334,6 +375,7 @@ class AnalyticsWorker:
         await self.reclaim_pending()
         await self.check_stream_health()
         last_claim_check = time.monotonic()
+        consecutive_nogroup = 0
 
         while not self._stop_event.is_set():
             try:
@@ -343,6 +385,20 @@ class AnalyticsWorker:
                     last_claim_check = time.monotonic()
 
                 await self._read_group(stream_id=">", block_ms=self._block_ms)
+                consecutive_nogroup = 0
+            except ResponseError as exc:
+                if _is_nogroup_error(exc):
+                    consecutive_nogroup += 1
+                    logger.warning(
+                        "Click stream group missing (NOGROUP in XREADGROUP); "
+                        "recreating at ID 0 with MKSTREAM"
+                    )
+                    await self.ensure_group()
+                    if consecutive_nogroup > 1:
+                        await asyncio.sleep(0.1)
+                    continue
+                logger.warning("Analytics worker error: %s", type(exc).__name__)
+                await asyncio.sleep(1.0)
             except (
                 RedisError,
                 SQLAlchemyError,

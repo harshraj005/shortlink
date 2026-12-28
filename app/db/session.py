@@ -19,8 +19,9 @@ def create_engine_from_url(
     database_url: str,
     pool_size: int = 8,
     max_overflow: int = 8,
+    pool_timeout: float = 2.0,
 ) -> AsyncEngine:
-    """Create an async SQLAlchemy engine with bounded pool sizing."""
+    """Create an async SQLAlchemy engine with bounded pool sizing and short wait timeout."""
     url = make_url(database_url)
     if url.get_backend_name() == "postgresql" and url.get_driver_name() == "asyncpg":
         connect_kwargs: dict[str, object] = {
@@ -50,6 +51,7 @@ def create_engine_from_url(
             pool_pre_ping=True,
             pool_size=pool_size,
             max_overflow=max_overflow,
+            pool_timeout=pool_timeout,
         )
 
     return create_async_engine(
@@ -57,6 +59,7 @@ def create_engine_from_url(
         pool_pre_ping=True,
         pool_size=pool_size,
         max_overflow=max_overflow,
+        pool_timeout=pool_timeout,
     )
 
 

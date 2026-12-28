@@ -7,11 +7,12 @@ from fastapi.responses import RedirectResponse
 from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import get_analytics_publisher, get_cache, get_redis
+from app.api.deps import get_analytics_publisher, get_cache, get_redis, get_redis_breaker
 from app.core.config import Settings, get_settings
 from app.core.exceptions import RateLimitError, UrlGoneError, UrlNotFoundError
 from app.core.metrics import record_redirect
 from app.core.rate_limit import REDIRECT_WINDOW_SECONDS, check_rate_limit, get_client_ip
+from app.core.redis_breaker import RedisCircuitBreaker
 from app.db.session import get_db
 from app.services import url_service
 from app.services.analytics import AnalyticsPublisher
@@ -30,6 +31,7 @@ async def redirect_short_url(
     cache: Annotated[UrlCache, Depends(get_cache)],
     analytics: Annotated[AnalyticsPublisher, Depends(get_analytics_publisher)],
     settings: Annotated[Settings, Depends(get_settings)],
+    breaker: Annotated[RedisCircuitBreaker | None, Depends(get_redis_breaker)],
 ) -> RedirectResponse:
     """Redirect visitor to the original long URL using HTTP 302."""
     start = time.perf_counter()
@@ -50,6 +52,7 @@ async def redirect_short_url(
                 referrer=referrer,
                 user_agent=user_agent,
                 ip_hash_salt=settings.IP_HASH_SALT,
+                breaker=breaker,
             )
         except RateLimitError:
             record_redirect("rate_limited", "rate_limited", time.perf_counter() - start)
@@ -111,6 +114,7 @@ async def redirect_short_url(
         identifier=client_ip or "unknown",
         limit=settings.REDIRECT_RATE_LIMIT_PER_MIN,
         window_seconds=REDIRECT_WINDOW_SECONDS,
+        breaker=breaker,
     )
     url = await url_service.get_active_url(session=db, code=code, cache=cache)
     await analytics.publish_click(

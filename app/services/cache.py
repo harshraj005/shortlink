@@ -1,3 +1,4 @@
+import asyncio
 import json
 import logging
 from dataclasses import dataclass
@@ -5,6 +6,8 @@ from datetime import UTC, datetime
 
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
+
+from app.core.redis_breaker import RedisCircuitBreaker
 
 logger = logging.getLogger(__name__)
 
@@ -69,16 +72,41 @@ def _deserialize(raw: str) -> CachedUrl:
 class UrlCache:
     """Redis cache wrapper for redirect lookups with graceful error fallback."""
 
-    def __init__(self, redis_client: Redis) -> None:
+    def __init__(self, redis_client: Redis, breaker: RedisCircuitBreaker | None = None) -> None:
         self._redis = redis_client
+        self._breaker = breaker
+
+    def _allow(self) -> bool:
+        return self._breaker is None or self._breaker.allow_request()
+
+    def _record_success(self) -> None:
+        if self._breaker is not None:
+            self._breaker.record_success()
+
+    def _record_failure(self, context: str, exc: BaseException) -> None:
+        if self._breaker is not None:
+            self._breaker.record_failure(exc)
+            logger.debug("Redis cache error in %s: %s", context, type(exc).__name__)
+        else:
+            logger.warning("Redis cache error in %s: %s", context, type(exc).__name__)
+
+    def _release_cancelled(self) -> None:
+        if self._breaker is not None:
+            self._breaker.release_cancelled_probe()
 
     async def lookup(self, code: str) -> CacheLookupResult:
         """Fetch url:{code} and miss:{code} in one MGET; url:{code} takes precedence."""
+        if not self._allow():
+            return CacheLookupResult()
         try:
             raw_url, raw_miss = await self._redis.mget(url_key(code), miss_key(code))
+        except asyncio.CancelledError:
+            self._release_cancelled()
+            raise
         except (RedisError, OSError, TimeoutError) as exc:
-            logger.warning("Redis cache error in lookup: %s", type(exc).__name__)
+            self._record_failure("lookup", exc)
             return CacheLookupResult()
+        self._record_success()
 
         if raw_url is not None:
             try:
@@ -94,11 +122,17 @@ class UrlCache:
 
     async def get_url(self, code: str) -> CachedUrl | None:
         """Return cached URL metadata for code, or None on miss or Redis error."""
+        if not self._allow():
+            return None
         try:
             raw_url = await self._redis.get(url_key(code))
+        except asyncio.CancelledError:
+            self._release_cancelled()
+            raise
         except (RedisError, OSError, TimeoutError) as exc:
-            logger.warning("Redis cache error in get_url: %s", type(exc).__name__)
+            self._record_failure("get_url", exc)
             return None
+        self._record_success()
 
         if raw_url is None:
             return None
@@ -117,28 +151,56 @@ class UrlCache:
                 return
             ttl = min(MAX_CACHE_TTL_SECONDS, max(1, int(remaining)))
 
+        if not self._allow():
+            return
         try:
             await self._redis.set(url_key(code), _serialize(cached), ex=ttl)
+        except asyncio.CancelledError:
+            self._release_cancelled()
+            raise
         except (RedisError, OSError, TimeoutError) as exc:
-            logger.warning("Redis cache error in set_url: %s", type(exc).__name__)
+            self._record_failure("set_url", exc)
+            return
+        self._record_success()
 
     async def set_miss(self, code: str) -> None:
         """Negative-cache an unknown code under miss:{code} for 60 seconds."""
+        if not self._allow():
+            return
         try:
             await self._redis.set(miss_key(code), "1", ex=NEGATIVE_CACHE_TTL_SECONDS)
+        except asyncio.CancelledError:
+            self._release_cancelled()
+            raise
         except (RedisError, OSError, TimeoutError) as exc:
-            logger.warning("Redis cache error in set_miss: %s", type(exc).__name__)
+            self._record_failure("set_miss", exc)
+            return
+        self._record_success()
 
     async def clear_miss(self, code: str) -> None:
         """Remove any stale negative-cache entry for a newly created code."""
+        if not self._allow():
+            return
         try:
             await self._redis.delete(miss_key(code))
+        except asyncio.CancelledError:
+            self._release_cancelled()
+            raise
         except (RedisError, OSError, TimeoutError) as exc:
-            logger.warning("Redis cache error in clear_miss: %s", type(exc).__name__)
+            self._record_failure("clear_miss", exc)
+            return
+        self._record_success()
 
     async def invalidate(self, code: str) -> None:
         """Invalidate both url:{code} and miss:{code} cache entries."""
+        if not self._allow():
+            return
         try:
             await self._redis.delete(url_key(code), miss_key(code))
+        except asyncio.CancelledError:
+            self._release_cancelled()
+            raise
         except (RedisError, OSError, TimeoutError) as exc:
-            logger.warning("Redis cache error in invalidate: %s", type(exc).__name__)
+            self._record_failure("invalidate", exc)
+            return
+        self._record_success()

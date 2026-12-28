@@ -28,9 +28,15 @@ from starlette.responses import Response
 from app.api.v1.auth import router as auth_v1_router
 from app.api.v1.urls import router as urls_v1_router
 from app.core.config import Settings, get_settings
-from app.core.exceptions import AppError, RateLimitBackendUnavailableError, RateLimitError
+from app.core.exceptions import (
+    AppError,
+    AuthBusyError,
+    RateLimitBackendUnavailableError,
+    RateLimitError,
+)
 from app.core.logging import configure_logging
 from app.core.metrics import mark_metrics_process_dead
+from app.core.redis_breaker import RedisCircuitBreaker
 from app.core.security_headers import SecurityHeadersAndCsrfMiddleware
 from app.db.session import DatabaseUnavailableError, create_engine_from_url, create_session_factory
 from app.redirect import router as redirect_router
@@ -58,18 +64,24 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         settings.DATABASE_URL,
         pool_size=settings.DB_POOL_SIZE,
         max_overflow=settings.DB_MAX_OVERFLOW,
+        pool_timeout=settings.DB_POOL_TIMEOUT_SECONDS,
     )
     redis_client = Redis.from_url(
         settings.REDIS_URL,
         decode_responses=True,
-        socket_connect_timeout=0.5,
-        socket_timeout=0.5,
+        socket_connect_timeout=settings.REDIS_SOCKET_CONNECT_TIMEOUT_SECONDS,
+        socket_timeout=settings.REDIS_SOCKET_TIMEOUT_SECONDS,
         max_connections=settings.REDIS_MAX_CONNECTIONS,
+    )
+    redis_breaker = RedisCircuitBreaker(
+        failure_threshold=settings.REDIS_CIRCUIT_FAILURE_THRESHOLD,
+        open_seconds=settings.REDIS_CIRCUIT_OPEN_SECONDS,
     )
     http_client = httpx.AsyncClient(timeout=2.0)
     app.state.db_engine = engine
     app.state.session_factory = create_session_factory(engine)
     app.state.redis = redis_client
+    app.state.redis_breaker = redis_breaker
     app.state.http_client = http_client
     try:
         yield
@@ -98,11 +110,12 @@ async def rate_limit_error_handler(request: Request, exc: RateLimitError) -> Res
 
 
 @app.exception_handler(RateLimitBackendUnavailableError)
-async def rate_limit_backend_unavailable_handler(
+@app.exception_handler(AuthBusyError)
+async def service_unavailable_retry_handler(
     request: Request,
-    exc: RateLimitBackendUnavailableError,
+    exc: RateLimitBackendUnavailableError | AuthBusyError,
 ) -> Response:
-    """Return 503 + Retry-After when a fail-closed rate limit cannot reach Redis."""
+    """Return 503 + Retry-After when auth or fail-closed rate limiting is unavailable."""
     if _wants_html(request):
         return render_error_html(request, 503, get_settings(), retry_after=exc.retry_after)
     return JSONResponse(
