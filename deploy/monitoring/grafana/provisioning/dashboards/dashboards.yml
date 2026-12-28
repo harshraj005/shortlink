@@ -1,0 +1,11 @@
+apiVersion: 1
+
+providers:
+  - name: ShortLink
+    orgId: 1
+    folder: ShortLink
+    type: file
+    disableDeletion: false
+    editable: true
+    options:
+      path: /var/lib/grafana/dashboards

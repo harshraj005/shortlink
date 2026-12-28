@@ -100,6 +100,19 @@ class RateLimitBackendUnavailableError(AppError):
         self.retry_after = max(1, retry_after)
 
 
+class AuthBusyError(AppError):
+    """Raised when Argon2 hashing queue is saturated or max wait elapses."""
+
+    def __init__(
+        self,
+        retry_after: int = 2,
+        code: str = "AUTH_BUSY",
+        message: str = "Authentication service is busy. Please try again shortly.",
+    ) -> None:
+        super().__init__(status_code=503, code=code, message=message)
+        self.retry_after = max(1, retry_after)
+
+
 class ForbiddenError(AppError):
     """Raised when CSRF validation fails or an action is forbidden."""
 

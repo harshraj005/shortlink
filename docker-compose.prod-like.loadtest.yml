@@ -1,0 +1,9 @@
+# ==============================================================================
+# WARNING: FOR SYNTHETIC SINGLE-IP BENCHMARKS ONLY (paired with prod-like + loadtest).
+# Relaxes Nginx limit_req via deploy/nginx/nginx.loadtest.conf.
+# NEVER USE IN PRODUCTION.
+# ==============================================================================
+services:
+  nginx:
+    volumes:
+      - ./deploy/nginx/nginx.loadtest.conf:/etc/nginx/nginx.conf:ro

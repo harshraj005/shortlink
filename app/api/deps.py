@@ -7,6 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings, get_settings
 from app.core.exceptions import UnauthorizedError, UnsupportedMediaTypeError
+from app.core.redis_breaker import RedisCircuitBreaker
 from app.core.security import SESSION_COOKIE_NAME, decode_access_token
 from app.db.models import User
 from app.db.session import get_db
@@ -20,6 +21,11 @@ def get_redis(request: Request) -> Redis:
     return request.app.state.redis
 
 
+def get_redis_breaker(request: Request) -> RedisCircuitBreaker | None:
+    """Return the application's per-process Redis circuit breaker if initialized."""
+    return getattr(request.app.state, "redis_breaker", None)
+
+
 def get_http_client(request: Request) -> httpx.AsyncClient | None:
     """Return shared httpx AsyncClient from app state if initialized."""
     return getattr(request.app.state, "http_client", None)
@@ -27,7 +33,7 @@ def get_http_client(request: Request) -> httpx.AsyncClient | None:
 
 def get_cache(request: Request) -> UrlCache:
     """Provide a UrlCache backed by the application's Redis client."""
-    return UrlCache(get_redis(request))
+    return UrlCache(get_redis(request), breaker=get_redis_breaker(request))
 
 
 def get_analytics_publisher(
@@ -35,7 +41,11 @@ def get_analytics_publisher(
     settings: Annotated[Settings, Depends(get_settings)],
 ) -> AnalyticsPublisher:
     """Provide an AnalyticsPublisher backed by Redis and IP_HASH_SALT."""
-    return AnalyticsPublisher(get_redis(request), settings.IP_HASH_SALT)
+    return AnalyticsPublisher(
+        get_redis(request),
+        settings.IP_HASH_SALT,
+        breaker=get_redis_breaker(request),
+    )
 
 
 def require_json_content_type(request: Request) -> None:

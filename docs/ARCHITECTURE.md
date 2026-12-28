@@ -40,7 +40,12 @@ flowchart LR
     W --> PG
 ```
 
-**MVP deployment:** Docker Compose with `app`, `worker`, `postgres`, `redis`. The same design scales horizontally by adding app instances behind a load balancer.
+**MVP deployment:** Docker Compose with `app`, `worker`, `partition-manager`, `postgres`, `redis`. The same design scales horizontally by adding app instances behind a load balancer.
+
+**Prod-like verification stack (`docker-compose.prod-like.yml`, never used for dev):**
+- **Nginx edge (`deploy/nginx/nginx.conf`):** fronts `3` `app` replicas (`UVICORN_WORKERS=2`, `cpus: "1.5"`, `mem_limit: 512m`, `DB_POOL_SIZE=4`, `DB_MAX_OVERFLOW=4` → `64 < 100` Postgres connections) over a keepalive (`128`) upstream, overwrites `X-Forwarded-For` with `$remote_addr` (`TRUSTED_PROXY_IPS=172.30.0.0/24`), sets `gzip off` and `client_max_body_size 1m`, denies `/health/details` and `/metrics` (`404`), and enforces a coarse edge `limit_req` (`rate=20r/s burst=40 nodelay`). A separate `deploy/nginx/nginx.loadtest.conf` (mounted only by `docker-compose.prod-like.loadtest.yml`) relaxes `limit_req` for single-IP synthetic benchmarks.
+- **Observability (internal only):** `prometheus-client` runs in multiprocess mode (`PROMETHEUS_MULTIPROC_DIR`) on internal port `9100` (`app/core/metrics_server.py`, never published or routed via Nginx), exposing `shortlink_redirects_total{outcome}`, `shortlink_redirect_cache_events_total{result}`, `shortlink_redirect_duration_seconds{path_type}` (buckets `1..1000 ms` including `5/10/25/50/75/100 ms`), `shortlink_http_requests_total{method,status_code}` (no `path` label), and `shortlink_db_pool_{size,checked_out,overflow}` (`livesum`). Scraped alongside `postgres_exporter`, `redis_exporter` (`--check-streams=clicks`), and `cadvisor` (parameterized `${DOCKER_ROOT_DIR:-/var/lib/docker}` for Snap Docker; exports root cgroup only without `privileged: true`). Prometheus (`127.0.0.1:9090`) and Grafana (`127.0.0.1:3000`, password from `GRAFANA_ADMIN_PASSWORD`) bind loopback only.
+- **Multi-machine load guide:** see [LOCAL_REALISTIC_TESTING.md](LOCAL_REALISTIC_TESTING.md).
 
 ## 3. Key flows
 
@@ -202,8 +207,43 @@ Error shape: `{"error": {"code": "ALIAS_TAKEN", "message": "..."}}`. Status code
 - Analytics workers run as **2 replicas** in the `analytics_workers` consumer group (`WORKER_BATCH_SIZE=2500`), inserting via a single `unnest` multi-row `INSERT ... JOIN urls ... RETURNING`, locking `urls` rows strictly in ascending `url_id` order (`FOR NO KEY UPDATE` to avoid conflicting with FK `KEY SHARE` checks and prevent deadlocks), and applying a single bulk `UPDATE urls ... FROM unnest(...)`.
 - `XAUTOCLAIM` recovery uses `WORKER_CLAIM_MIN_IDLE_MS=60000` (60 s) so a live worker's active 2,500–5,000-row batch is not stolen during brief DB stalls, while dead consumers are reclaimed on startup and every `WORKER_CLAIM_INTERVAL_SECONDS=30.0`. Commit-then-`XACK` ordering provides at-least-once delivery; a crash between Postgres `COMMIT` and Redis `XACK` may replay that batch and slightly overcount `click_count`.
 - Lag/pending monitoring: workers log `WARNING` on `lag > STREAM_LAG_WARN_THRESHOLD` (`5000`) or `pending > STREAM_PENDING_WARN_THRESHOLD` (`5000`) — **not** on `xlen`, because `MAXLEN ~ 1,000,000` intentionally retains ~1M already-acked entries — and log a dedicated trimming-risk `WARNING` when `lag > 50%` of `CLICKS_STREAM_MAXLEN` (`500,000`). Internal-only `GET /health/details` checks `X-Health-Token` against `HEALTH_DETAILS_TOKEN` using `secrets.compare_digest` (returns `404` when unset or mismatched, never logs the token) and exposes `{xlen, maxlen, pending, lag, lag_ratio, consumers, trim_risk, warn}`. Public `GET /health` omits internal stream metrics.
-- `Server-Timing` on `GET` `302`/`404`/`410` is gated behind `ENABLE_SERVER_TIMING` (default `false` everywhere / off in production; enabled only in `docker-compose.loadtest.yml`).
+- `Server-Timing` on `GET` `302`/`404`/`410` is gated behind `ENABLE_SERVER_TIMING` (default `false` everywhere / off in production; latency benchmarks in M11 use the Prometheus histogram instead).
 - Cache invalidation on every mutation to keep "short URL → correct URL" invariant.
+- **Known operational note from M11 `FLUSHALL` drill:** `AnalyticsWorker.run()` calls `ensure_group()` only at startup, not on `NOGROUP` `ResponseError` inside the read loop. After a Redis `FLUSHALL`, workers log `Analytics worker error: ResponseError` until restarted (restarting immediately recreated `analytics_workers` and drained all `17,635` post-flush events to `lag=0`). Future improvement: handle `NOGROUP` in `run()` to call `ensure_group()` automatically.
+
+### M11 Prod-Like Verification Summary (`host-contended, lower bound`)
+
+Hardware: `AMD Ryzen 5 5625U with Radeon Graphics` (6C/12T), `14 GiB` RAM, Linux `7.0.0-38-generic`, Snap Docker (`DockerRootDir=/var/snap/docker/common/var-lib-docker`), **battery (`AC=0`), `scaling_governor=performance`**, single host running both k6 and stack (`3` `app` replicas × `1.5` CPU / `2` workers, `2` `worker` replicas, Nginx, Postgres, Redis, monitoring).
+
+| Scenario | Target RPS | Actual RPS (`dropped`) | Checks (`0` = all ok) | Client p50 / p95 / p99 (ms) | Server p50 / p95 / p99 (ms, Prom) | Hit Ratio | Verdict |
+|----------|------------|------------------------|------------------------|-----------------------------|-----------------------------------|-----------|---------|
+| `steady_1200.js` (10m) | `1,200` | `1,151.81` (`28,284` / `3.93%`) | `100.00%` (`691,716`) | `104.25 / 1,690 / 2,360` | `8.69 / >1,000 / >1,000` | `0.9804` | **Not Met** |
+| `ramp_5000.js` (2m, `20s`/step) | ramp `→ 5,000` | `1,001.82` avg (`187,513`) | `100.00%` (`121,479`) | `30.34 / 3,100 / 3,310` | `3.00 / 42.93 / 63.29` | `0.9800` | **Not Met** |
+| `spike_1200_5000.js` (2.5m) | `1,200 → 5,000 → 1,200` | `1,160.10` avg (`232,614`) | `100.00%` (`175,384`) | `216.48 / 2,960 / 3,290` | `11.06 / 52.96 / 361.28` | `0.9806` | **Not Met** |
+| `mixed_workload.js` (1m, valid logins) | `600` | `595.36` (`428`) | `100.00%` (`35,728`) | `5.43 / 537.43 / 973.21` | `1.01 / 48.63 / 93.37` | `0.9793` | CPU-bound (Argon2) |
+| Default `300/min` proof (spoofed XFF) | `~16.7` | `330` reqs | `300` `302` / `30` `429` | — | — | `1.0000` | **Met** (`Retry-After: 27–28`, key `rl:redirect:172.30.0.1:*` only) |
+
+Note on `mixed_workload.js`: an earlier 2m run where `.local` failed email validation (`login ok: 0%` fast `422`) had `0` drops and redirect client `3.04 / 4.17 / 9.28 ms` (server `0.52 / 0.99 / 2.19 ms`). Once `@loadtest.example.com` exercised real Argon2 hashing (`~3 logins/s`), CPU contention under `1.5` CPU/replica pushed server p99 to `93.37 ms`.
+
+**Isolated capacity probe (`cpus: 1.5`, `2` workers per replica, `5,000` warmed codes):**
+
+| Replicas | Clean Max RPS (`0` drops) | Server p50 / p95 / p99 (ms) | Saturation Point | Scaling vs 1 Replica |
+|----------|---------------------------|-----------------------------|------------------|----------------------|
+| `1` | `500` | `0.62 / 3.46 / 7.05` | `600` (`582.91` deliv., `207` drops) | `1.00×` |
+| `2` | `800` | `0.62 / 9.97 / 40.63` | `1,000` (`955.46` deliv., `645` drops) | `1.64×` |
+| `3` | `1,000` | `0.72 / 7.08 / 55.04` | `1,200` (`1,180.72` deliv., `273` drops) | `2.02×` |
+
+At `1,200 rps` on 3 replicas, all `app` containers pinned their CFS quota (`155.2% / 158.1% / 156.7%`) while Nginx (`31.8%`), Redis (`38.9%`), Postgres (`79.0%`), and workers (`55.6% / 56.2%`) retained headroom. Sizing formula `ceil(5000 / (rps_per_replica * 0.7))` gives **`ceil(5000 / (500 * 0.7)) = 15` app replicas** (`cpus: "1.5"`, `2` workers each) based on the isolated 1-replica rate on this battery-powered host (`22` using the host-contended 3-replica `333 rps/replica` figure).
+
+**Failure drills (`3` replicas, `500 rps` constant-arrival-rate):**
+
+| Drill | Requests | Unexpected Error Rate | Dropped Iterations | Client p50 / p95 / p99 (ms) | Recovery & Notes |
+|-------|----------|-----------------------|--------------------|-----------------------------|------------------|
+| Kill `app-2` (`40s`) | `20,000` | `0.00%` (`0`) | `0` | `2.98 / 4.95 / 8.51` | Instant Nginx failover (peak `32.2 ms` p99 during kill second); `app-2` recreated in `1.21 s` |
+| Stop `worker-1` (`15s`) | `20,001` | `0.00%` (`0`) | `0` | `3.06 / 4.90 / 6.88` | `worker-2` absorbed load (`pending=4, lag=2` mid-outage → `0/0` post-restart) |
+| Stop `redis` (`15s`) | `18,730` | `0.00%` (`0`) | `3,771` | `3.38 / 2,967.39 / 3,790.07` | Postgres fallback served every redirect; p99 returned to `4.1 ms` `~5 s` after `docker start`; `analytics_workers` intact (`lag=0`) |
+| Restart `postgres` (`40s`) | `20,001` | `0.045%` (`9` × `503`) | `0` | `3.07 / 4.56 / 6.98` | All `9` `503`s were unknown-code misses in a `0.86 s` window (`t+0.09s..+0.95s`); `19,574/19,574` warm hits stayed `302` |
+| `FLUSHALL` Redis (`45s`) | `22,501` | `0.00%` (`0`) | `0` | `3.04 / 6.56 / 7.97` | Hit ratio `97.78% → 83.12% → 92.40%`. Workers logged `ResponseError` (`NOGROUP`) until restarted, then recreated group and drained `17,635` events (`lag=0`) in `≤ 5 s` |
 
 ## 10. Scaling roadmap (beyond MVP)
 

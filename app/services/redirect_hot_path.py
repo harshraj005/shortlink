@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import time
 from datetime import UTC, datetime
@@ -6,6 +7,8 @@ from redis.asyncio import Redis
 from redis.exceptions import RedisError
 
 from app.core.exceptions import RateLimitError, UrlGoneError, UrlNotFoundError
+from app.core.metrics import record_cache_event
+from app.core.redis_breaker import RedisCircuitBreaker
 from app.services.analytics import (
     CLICKS_STREAM_KEY,
     CLICKS_STREAM_MAXLEN,
@@ -74,15 +77,20 @@ async def execute_redirect_hot_path(
     referrer: str | None,
     user_agent: str | None,
     ip_hash_salt: str,
+    breaker: RedisCircuitBreaker | None = None,
 ) -> tuple[str, str | None]:
     """Run rate limit + cache lookup + conditional XADD in one Redis round trip.
 
     Returns a tuple (outcome, long_url):
       - ("REDIRECT", long_url): active URL resolved and click already pushed to stream.
       - ("HIT_NEEDS_CHECK", raw_url): cached URL requires Python status/expiry check.
-      - ("MISS", None): cache miss or Redis error; fall back to Postgres.
+      - ("MISS", None): cache miss or Redis error/open breaker; fall back to Postgres.
     Raises RateLimitError (429), UrlNotFoundError (404), or UrlGoneError (410).
     """
+    if breaker is not None and not breaker.allow_request():
+        record_cache_event("error")
+        return ("MISS", None)
+
     now_epoch = int(time.time())
     window_id = now_epoch // rl_window_seconds
     rl_identifier = client_ip or "unknown"
@@ -104,17 +112,31 @@ async def execute_redirect_hot_path(
             hash_ip(client_ip, ip_hash_salt) or "",
             str(CLICKS_STREAM_MAXLEN),
         )
+    except asyncio.CancelledError:
+        if breaker is not None:
+            breaker.release_cancelled_probe()
+        raise
     except (RedisError, OSError, TimeoutError) as exc:
-        logger.warning("Redis hot-path error: %s", type(exc).__name__)
+        if breaker is not None:
+            breaker.record_failure(exc)
+            logger.debug("Redis hot-path error: %s", type(exc).__name__)
+        else:
+            logger.warning("Redis hot-path error: %s", type(exc).__name__)
+        record_cache_event("error")
         return ("MISS", None)
+
+    if breaker is not None:
+        breaker.record_success()
 
     outcome, payload = str(result[0]), str(result[1])
     if outcome == "RATE_LIMITED":
         retry_after = max(1, rl_window_seconds - (now_epoch % rl_window_seconds))
         raise RateLimitError(retry_after=retry_after)
     if outcome == "MISS_NEG":
+        record_cache_event("hit")
         raise UrlNotFoundError()
     if outcome == "HIT_RECORDED":
+        record_cache_event("hit")
         try:
             cached = _deserialize(payload)
         except (ValueError, KeyError, TypeError):
@@ -123,5 +145,7 @@ async def execute_redirect_hot_path(
             raise UrlGoneError()
         return ("REDIRECT", cached.long_url)
     if outcome == "HIT":
+        record_cache_event("hit")
         return ("HIT_NEEDS_CHECK", payload)
+    record_cache_event("miss")
     return ("MISS", None)

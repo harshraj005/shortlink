@@ -23,6 +23,14 @@ class Settings(BaseSettings):
     DATABASE_URL: str
 
     REDIS_URL: str = "redis://localhost:6379/0"
+    REDIS_SOCKET_CONNECT_TIMEOUT_SECONDS: float = 0.1
+    REDIS_SOCKET_TIMEOUT_SECONDS: float = 0.15
+    REDIS_CIRCUIT_FAILURE_THRESHOLD: int = 5
+    REDIS_CIRCUIT_OPEN_SECONDS: float = 5.0
+
+    ARGON2_MAX_CONCURRENCY: int = 1
+    ARGON2_MAX_WAITERS: int = 20
+    ARGON2_MAX_WAIT_SECONDS: float = 3.0
 
     SAFE_BROWSING_API_KEY: str = ""
     TRUSTED_PROXY_IPS: str = ""
@@ -30,6 +38,8 @@ class Settings(BaseSettings):
 
     LOG_LEVEL: str = "INFO"
     ENABLE_SERVER_TIMING: bool = False
+    METRICS_ENABLED: bool = False
+    METRICS_PORT: int = 9100
     HEALTH_DETAILS_TOKEN: str = ""
     REDIRECT_RATE_LIMIT_PER_MIN: int = 300
     UVICORN_WORKERS: int = 4
@@ -49,6 +59,7 @@ class Settings(BaseSettings):
     # Default (2 worker replicas): 4 * (8 + 8) + 2 * (4 + 4) = 80 < 100 (20 headroom).
     DB_POOL_SIZE: int = 8
     DB_MAX_OVERFLOW: int = 8
+    DB_POOL_TIMEOUT_SECONDS: float = 2.0
     WORKER_DB_POOL_SIZE: int = 4
     WORKER_DB_MAX_OVERFLOW: int = 4
 

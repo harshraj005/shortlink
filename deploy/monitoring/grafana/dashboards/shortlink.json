@@ -1,0 +1,94 @@
+{
+  "uid": "shortlink-prod-like",
+  "title": "ShortLink — Prod-like Overview",
+  "tags": ["shortlink", "m11"],
+  "timezone": "utc",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "5s",
+  "time": { "from": "now-15m", "to": "now" },
+  "panels": [
+    {
+      "id": 1,
+      "type": "timeseries",
+      "title": "Redirect RPS by outcome",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "targets": [
+        { "expr": "sum by (outcome) (rate(shortlink_redirects_total[15s]))", "legendFormat": "{{outcome}}" }
+      ]
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "Server-side Redirect Latency (cache hit, ms)",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "fieldConfig": { "defaults": { "unit": "ms" } },
+      "targets": [
+        { "expr": "1000 * histogram_quantile(0.50, sum by (le) (rate(shortlink_redirect_duration_seconds_bucket{path_type=\"hit\"}[30s])))", "legendFormat": "p50" },
+        { "expr": "1000 * histogram_quantile(0.95, sum by (le) (rate(shortlink_redirect_duration_seconds_bucket{path_type=\"hit\"}[30s])))", "legendFormat": "p95" },
+        { "expr": "1000 * histogram_quantile(0.99, sum by (le) (rate(shortlink_redirect_duration_seconds_bucket{path_type=\"hit\"}[30s])))", "legendFormat": "p99" }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "HTTP Error Rate (4xx / 5xx)",
+      "gridPos": { "h": 7, "w": 8, "x": 0, "y": 8 },
+      "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "fieldConfig": { "defaults": { "unit": "percentunit" } },
+      "targets": [
+        { "expr": "sum(rate(shortlink_http_requests_total{status_code=~\"5..\"}[30s])) / clamp_min(sum(rate(shortlink_http_requests_total[30s])), 0.001)", "legendFormat": "5xx rate" },
+        { "expr": "sum(rate(shortlink_http_requests_total{status_code=~\"4..\"}[30s])) / clamp_min(sum(rate(shortlink_http_requests_total[30s])), 0.001)", "legendFormat": "4xx rate" }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "timeseries",
+      "title": "Cache Hit Ratio (Lua Hot Path)",
+      "gridPos": { "h": 7, "w": 8, "x": 8, "y": 8 },
+      "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "fieldConfig": { "defaults": { "unit": "percentunit", "min": 0, "max": 1 } },
+      "targets": [
+        { "expr": "sum(rate(shortlink_redirect_cache_events_total{result=\"hit\"}[30s])) / clamp_min(sum(rate(shortlink_redirect_cache_events_total[30s])), 0.001)", "legendFormat": "hit ratio" }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Redis Stream Length & Consumer Group Lag/Pending",
+      "gridPos": { "h": 7, "w": 8, "x": 16, "y": 8 },
+      "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "targets": [
+        { "expr": "redis_stream_length{stream=\"clicks\"}", "legendFormat": "xlen" },
+        { "expr": "redis_stream_group_lag{stream=\"clicks\",group=\"analytics_workers\"}", "legendFormat": "lag" },
+        { "expr": "redis_stream_group_messages_pending{stream=\"clicks\",group=\"analytics_workers\"}", "legendFormat": "pending" }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "DB Connections & App Pool Usage",
+      "gridPos": { "h": 7, "w": 12, "x": 0, "y": 15 },
+      "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "targets": [
+        { "expr": "sum(pg_stat_database_numbackends{datname=\"shortlink\"})", "legendFormat": "pg backends" },
+        { "expr": "sum(shortlink_db_pool_checked_out)", "legendFormat": "pool checked out" },
+        { "expr": "sum(shortlink_db_pool_overflow)", "legendFormat": "pool overflow" },
+        { "expr": "sum(shortlink_db_pool_size)", "legendFormat": "pool size" }
+      ]
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Container CPU (cores) & Memory (bytes)",
+      "gridPos": { "h": 7, "w": 12, "x": 12, "y": 15 },
+      "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "targets": [
+        { "expr": "sum by (name) (rate(container_cpu_usage_seconds_total{name=~\"shortlink-.*\"}[30s]))", "legendFormat": "cpu {{name}}" },
+        { "expr": "container_memory_working_set_bytes{name=~\"shortlink-.*\"}", "legendFormat": "mem {{name}}" }
+      ]
+    }
+  ]
+}
