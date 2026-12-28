@@ -1,15 +1,17 @@
 # ==============================================================================
 # WARNING: FOR SYNTHETIC SINGLE-IP BENCHMARKS ONLY.
 # NEVER USE THIS COMPOSE OVERRIDE IN PRODUCTION OR ANY SHARED ENVIRONMENT.
-# It raises REDIRECT_RATE_LIMIT_PER_MIN to disable per-IP throttling for Locust.
+# It raises REDIRECT_RATE_LIMIT_PER_MIN to disable per-IP throttling for load gen.
+# Server-Timing stays OFF; use Prometheus histograms (port 9100 internal) instead.
 #
-# Usage:
+# Usage (dev Locust):
 #   docker compose -f docker-compose.yml -f docker-compose.loadtest.yml up -d --build
-# Always restore defaults afterwards:
-#   docker compose up -d
+# Usage (prod-like k6 — also include docker-compose.prod-like.loadtest.yml for Nginx):
+#   docker compose -f docker-compose.yml -f docker-compose.prod-like.yml \
+#     -f docker-compose.loadtest.yml -f docker-compose.prod-like.loadtest.yml up -d --build
 # ==============================================================================
 services:
   app:
     environment:
       REDIRECT_RATE_LIMIT_PER_MIN: "1000000"
-      ENABLE_SERVER_TIMING: "true"
+      ENABLE_SERVER_TIMING: "false"
