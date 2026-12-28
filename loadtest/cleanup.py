@@ -37,6 +37,36 @@ async def cleanup() -> None:
                 deleted_urls = int(res_urls.rowcount or 0)
                 await session.execute(delete(User).where(User.id == owner_id))
 
+            # Also clean synthetic mixed-workload users (lt_u*@loadtest.example.com / .local).
+            mixed_owner_ids = list(
+                (
+                    await session.execute(
+                        select(User.id).where(
+                            User.email.like("lt_u%@loadtest.example.com")
+                            | User.email.like("lt_u%@shortlink.local")
+                        )
+                    )
+                ).scalars()
+            )
+            if mixed_owner_ids:
+                mixed_url_ids = list(
+                    (
+                        await session.execute(
+                            select(Url.id).where(Url.user_id.in_(mixed_owner_ids))
+                        )
+                    ).scalars()
+                )
+                if mixed_url_ids:
+                    res = await session.execute(
+                        delete(ClickEvent).where(ClickEvent.url_id.in_(mixed_url_ids))
+                    )
+                    deleted_clicks += int(res.rowcount or 0)
+                    res_m = await session.execute(
+                        delete(Url).where(Url.user_id.in_(mixed_owner_ids))
+                    )
+                    deleted_urls += int(res_m.rowcount or 0)
+                await session.execute(delete(User).where(User.id.in_(mixed_owner_ids)))
+
             # Also clean any legacy unowned lt0000..lt1999 rows from earlier runs.
             legacy_ids = list(
                 (
