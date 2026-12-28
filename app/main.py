@@ -30,6 +30,7 @@ from app.api.v1.urls import router as urls_v1_router
 from app.core.config import Settings, get_settings
 from app.core.exceptions import AppError, RateLimitBackendUnavailableError, RateLimitError
 from app.core.logging import configure_logging
+from app.core.metrics import mark_metrics_process_dead
 from app.core.security_headers import SecurityHeadersAndCsrfMiddleware
 from app.db.session import DatabaseUnavailableError, create_engine_from_url, create_session_factory
 from app.redirect import router as redirect_router
@@ -76,6 +77,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         await http_client.aclose()
         await redis_client.aclose()
         await engine.dispose()
+        mark_metrics_process_dead()
 
 
 app = FastAPI(title="ShortLink", version="0.1.0", lifespan=lifespan)

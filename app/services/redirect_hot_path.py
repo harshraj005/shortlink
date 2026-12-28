@@ -6,6 +6,7 @@ from redis.asyncio import Redis
 from redis.exceptions import RedisError
 
 from app.core.exceptions import RateLimitError, UrlGoneError, UrlNotFoundError
+from app.core.metrics import record_cache_event
 from app.services.analytics import (
     CLICKS_STREAM_KEY,
     CLICKS_STREAM_MAXLEN,
@@ -106,6 +107,7 @@ async def execute_redirect_hot_path(
         )
     except (RedisError, OSError, TimeoutError) as exc:
         logger.warning("Redis hot-path error: %s", type(exc).__name__)
+        record_cache_event("error")
         return ("MISS", None)
 
     outcome, payload = str(result[0]), str(result[1])
@@ -113,8 +115,10 @@ async def execute_redirect_hot_path(
         retry_after = max(1, rl_window_seconds - (now_epoch % rl_window_seconds))
         raise RateLimitError(retry_after=retry_after)
     if outcome == "MISS_NEG":
+        record_cache_event("hit")
         raise UrlNotFoundError()
     if outcome == "HIT_RECORDED":
+        record_cache_event("hit")
         try:
             cached = _deserialize(payload)
         except (ValueError, KeyError, TypeError):
@@ -123,5 +127,7 @@ async def execute_redirect_hot_path(
             raise UrlGoneError()
         return ("REDIRECT", cached.long_url)
     if outcome == "HIT":
+        record_cache_event("hit")
         return ("HIT_NEEDS_CHECK", payload)
+    record_cache_event("miss")
     return ("MISS", None)

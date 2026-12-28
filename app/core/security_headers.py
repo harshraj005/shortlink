@@ -13,6 +13,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.core.config import get_settings
 from app.core.exceptions import ForbiddenError
+from app.core.metrics import record_http_request, update_db_pool_metrics
 from app.core.security import SESSION_COOKIE_NAME
 
 logger = logging.getLogger("app.http")
@@ -220,6 +221,11 @@ class SecurityHeadersAndCsrfMiddleware:
         try:
             await self.app(scope, next_receive, send_with_headers)
         finally:
+            record_http_request(method, status_code)
+            app_obj = scope.get("app")
+            state = getattr(app_obj, "state", None)
+            if state is not None:
+                update_db_pool_metrics(getattr(state, "db_engine", None))
             self._log_request(method, path, status_code, start)
 
     @staticmethod

@@ -30,6 +30,8 @@ class Settings(BaseSettings):
 
     LOG_LEVEL: str = "INFO"
     ENABLE_SERVER_TIMING: bool = False
+    METRICS_ENABLED: bool = False
+    METRICS_PORT: int = 9100
     HEALTH_DETAILS_TOKEN: str = ""
     REDIRECT_RATE_LIMIT_PER_MIN: int = 300
     UVICORN_WORKERS: int = 4
